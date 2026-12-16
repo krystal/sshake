@@ -91,14 +91,17 @@ module SSHake
     def execute(commands, options = nil, &block)
       options = create_options(options, block)
       command_to_execute = prepare_commands(commands, options)
+      # Always a separate object so nothing given to the logger is the
+      # command sent to the server.
+      log_command = options.redact(command_to_execute)
       
       # Execute the command
       response = Response.new
-      response.command = command_to_execute
+      response.command = log_command
       connect unless connected?
 
       klogger.group(id: @id, host: @host) do
-        klogger.info 'Executing command', command: command_to_execute, timeout: options.timeout
+        klogger.info 'Executing command', command: log_command, timeout: options.timeout
 
         begin
           channel = nil
@@ -108,7 +111,7 @@ module SSHake
               response.start_time = Time.now
 
               channel.exec(command_to_execute) do |_, success|
-                raise "Command \"#{command_to_execute}\" was unable to execute" unless success
+                raise "Command \"#{log_command}\" was unable to execute" unless success
 
                 ch.send_data(options.stdin) if options.stdin
 
@@ -120,13 +123,13 @@ module SSHake
                 ch.on_data do |_, data|
                   response.stdout += data
                   options.stdout&.call(data)
-                  klogger.debug "[stdout] #{data.gsub(/\r/, '').strip}"
+                  log_output_chunk(:stdout, data, options)
                 end
 
                 ch.on_extended_data do |_, _, data|
                   response.stderr += data.delete("\r")
                   options.stderr&.call(data)
-                  klogger.debug "[stderr] #{data.gsub(/\r/, '').strip}"
+                  log_output_chunk(:stderr, data, options)
                   if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
                     klogger.debug 'Sending sudo password', length: options.sudo_password.length
                     ch.send_data "#{options.sudo_password}\n"
@@ -144,7 +147,7 @@ module SSHake
                 end
 
                 ch.on_request('exit-signal') do |_, data|
-                  handle_exit_signal(response, data)
+                  handle_exit_signal(response, data, options)
                 end
 
                 if options.file_to_stream
@@ -210,14 +213,14 @@ module SSHake
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without
     # the "SIG" prefix, core dumped flag, error message and language tag. Short
     # or malformed payloads yield nil fields instead of raising.
-    def handle_exit_signal(response, data)
+    def handle_exit_signal(response, data, options)
       signal = normalize_remote_text(data.read_string)
       core_dumped = data.read_bool
-      error_message = normalize_remote_text(data.read_string)
+      error_message = normalize_remote_text(options.redact(data.read_string))
 
       response.exit_signal = signal.nil? || signal.empty? ? 'UNKNOWN' : signal
 
-      log_tags = { exit_signal: response.exit_signal, core_dumped: core_dumped }
+      log_tags = { exit_signal: options.redact(response.exit_signal), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
       klogger.info 'Exited', **log_tags
     end
@@ -234,6 +237,14 @@ module SSHake
       return unless response.exit_code.nil? && response.exit_signal.nil?
 
       klogger.warn 'Channel closed without an exit status or signal'
+    end
+
+    # Output is never logged for a command with redactions, as a secret may be
+    # split across chunks.
+    def log_output_chunk(stream, data, options)
+      return unless options.log_output? && options.redactions.empty?
+
+      klogger.debug "[#{stream}] #{data.delete("\r").strip}"
     end
 
   end
