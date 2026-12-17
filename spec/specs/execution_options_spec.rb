@@ -91,6 +91,17 @@ describe SSHake::ExecutionOptions do
       options = SSHake::ExecutionOptions.from_hash(log_output: false)
       expect(options.log_output?).to be false
     end
+
+    it 'should allow a file mode to be provided' do
+      options = SSHake::ExecutionOptions.from_hash(
+        file_mode: 0o644
+      )
+      expect(options.file_mode).to eq 0o644
+    end
+
+    it 'should not set a file mode by default' do
+      expect(SSHake::ExecutionOptions.from_hash({}).file_mode).to be nil
+    end
   end
 
   context '.from_block' do
@@ -158,6 +169,13 @@ describe SSHake::ExecutionOptions do
         r.log_output
       end
       expect(options.log_output?).to be true
+    end
+
+    it 'should allow a file mode to be provided' do
+      options = SSHake::ExecutionOptions.from_block do |r|
+        r.file_mode 0o640
+      end
+      expect(options.file_mode).to eq 0o640
     end
   end
 

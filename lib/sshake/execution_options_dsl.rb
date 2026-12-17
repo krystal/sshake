@@ -55,5 +55,9 @@ module SSHake
       @options.log_output = false
     end
 
+    def file_mode(mode)
+      @options.file_mode = mode
+    end
+
   end
 end

@@ -72,6 +72,14 @@ module SSHake
     # @return [Boolean, nil]
     attr_writer :log_output
 
+    # The permissions to give a file written with #write_data, such as 0o644.
+    # They are set on the uploaded file before it is moved into place, and must
+    # include owner read (0o400). If nil, the file is left owner-only (0o600).
+    # Has no effect on #execute.
+    #
+    # @return [Integer, nil]
+    attr_accessor :file_mode
+
     # Should errors be raised
     #
     # @return [Boolean]
@@ -131,6 +139,7 @@ module SSHake
         options.file_to_stream = hash[:file_to_stream]
         options.redactions = hash[:redact]
         options.log_output = hash[:log_output]
+        options.file_mode = hash[:file_mode]
         options
       end
 
