@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
+require 'stringio'
 require 'spec_helper'
 require 'sshake/session'
+require 'support/fake_ssh_connection'
 
 describe SSHake::Session do
   subject(:session) { SSHake::Session.new(HOST, USER, klogger: Klogger.new(:ssh, destination: '/dev/null')) }
@@ -456,5 +458,29 @@ describe SSHake::Session, '#write_data without a server' do
 
       expect { session.write_data('/etc/example', 'data') }.to raise_error(error)
     end
+  end
+end
+
+describe SSHake::Session, '#write_data with redactions' do
+  it 'redacts the destination in the logged mv and in the raised error' do
+    log = StringIO.new
+    session = described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: log))
+    sftp = instance_double(Net::SFTP::Session, mkdir!: nil, setstat!: nil, remove!: nil, rmdir!: nil)
+    file_factory = instance_double(Net::SFTP::Operations::FileFactory)
+    allow(sftp).to receive(:file).and_return(file_factory)
+    allow(file_factory).to receive(:open).and_yield(instance_double(Net::SFTP::Operations::File, write: nil))
+    # The mv runs through the real #execute and exits 1
+    connection = SSHakeSpecSupport::FakeSSHConnection.new([SSHakeSpecSupport::FakeSSHConnection.exit_status(1)])
+    connection.define_singleton_method(:sftp) { sftp }
+    session.instance_variable_set(:@session, connection)
+
+    expect do
+      session.write_data('/etc/s3cr3t-app/config', 'data', redact: 's3cr3t', raise_on_error: true)
+    end.to raise_error(SSHake::ExecutionError) { |error|
+      expect(error.message).to include('/etc/[FILTERED]-app/config')
+      expect(error.message).not_to include('s3cr3t')
+    }
+    expect(log.string).to include('/etc/[FILTERED]-app/config')
+    expect(log.string).not_to include('s3cr3t')
   end
 end
