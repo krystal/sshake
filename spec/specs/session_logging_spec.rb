@@ -210,6 +210,32 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 
+  # With a Fiber scheduler, timeout 0.6.0 and earlier deliver a command timeout
+  # as Timeout::Error, a StandardError, wherever the fiber is waiting, which
+  # may be a write to the log or to stderr.
+  context 'when a command timeout arrives while logging' do
+    it 'reports the command as timed out' do
+      allow(klogger).to receive(:debug).and_call_original
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(Timeout::Error)
+
+      response = nil
+      expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)]) }.not_to output.to_stderr
+
+      expect(response.timeout?).to be true
+      expect(log_messages).to include 'Command timed out'
+    end
+
+    it 'reports the command as timed out when it arrives while warning' do
+      allow(klogger).to receive(:debug).and_call_original
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(IOError, 'log closed')
+      allow(Kernel).to receive(:warn).and_raise(Timeout::Error)
+
+      response = execute_with([stdout_step('ok'), fake.exit_status(0)])
+
+      expect(response.timeout?).to be true
+    end
+  end
+
   context 'when there is no logger' do
     it 'runs the command once without logging or warning' do
       session.klogger = nil
@@ -310,5 +336,15 @@ describe SSHake::Session, '#disconnect' do
       'exception_message' => "disconnected: caf\uFFFD",
       'backtrace' => "caf\uFFFD.rb:1\nh\u00f4te.rb:2"
     )
+  end
+
+  it "raises a caller's timeout that arrives while logging the error" do
+    connection = double('Net::SSH session')
+    allow(connection).to receive(:close).and_raise(Net::SSH::Disconnect)
+    allow(Net::SSH).to receive(:start).and_return(connection)
+    session.connect
+    allow(session.klogger).to receive(:error).and_raise(Timeout::Error)
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
   end
 end

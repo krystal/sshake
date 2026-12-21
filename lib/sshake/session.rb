@@ -276,6 +276,8 @@ module SSHake
           exception_message: error.message,
           backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n"),
           **tags
+    rescue Timeout::Error
+      raise
     rescue StandardError => e
       warn_log_failure(e)
     end
@@ -285,14 +287,17 @@ module SSHake
     # reject, so the message and String tags are logged as UTF-8 copies.
     # Callers redact first, so redaction sees the original bytes. Any other
     # logger error, such as from a formatter, is reported with Kernel.warn, as
-    # Klogger does for its destinations. The interrupt from Timeout.timeout is
-    # not a StandardError, so command timeouts are not caught here. With no
-    # logger, nothing is logged.
+    # Klogger does for its destinations. Timeout::Error is raised, not warned
+    # about: with a Fiber scheduler, timeout 0.6.0 and earlier deliver a
+    # timeout as Timeout::Error wherever the fiber is waiting, such as a log
+    # write. With no logger, nothing is logged.
     def log(level, message, **tags)
       return if klogger.nil?
 
       tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
       klogger.public_send(level, Text.utf8(message), **tags)
+    rescue Timeout::Error
+      raise
     rescue StandardError => e
       warn_log_failure(e)
     end
@@ -328,10 +333,13 @@ module SSHake
       end
     end
 
-    # Best effort: stderr may itself be closed or broken.
+    # Best effort: stderr may itself be closed or broken. A timeout is raised,
+    # as in #log.
     def warn_log_failure(error)
       Kernel.warn "SSHake could not log (#{error.class}): #{Text.utf8(error.message)}"
       nil
+    rescue Timeout::Error
+      raise
     rescue StandardError
       nil
     end
