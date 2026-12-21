@@ -214,13 +214,16 @@ module SSHake
     # the "SIG" prefix, core dumped flag, error message and language tag. Short
     # or malformed payloads yield nil fields instead of raising.
     def handle_exit_signal(response, data, options)
-      signal = normalize_remote_text(data.read_string)
+      signal = data.read_string
+      signal = 'UNKNOWN' if signal.nil? || signal.empty?
       core_dumped = data.read_bool
+      # Redact the original bytes before converting to UTF-8, so a secret that
+      # is not valid UTF-8 still matches and the log line stays valid UTF-8.
       error_message = normalize_remote_text(options.redact(data.read_string))
 
-      response.exit_signal = signal.nil? || signal.empty? ? 'UNKNOWN' : signal
+      response.exit_signal = normalize_remote_text(signal)
 
-      log_tags = { exit_signal: options.redact(response.exit_signal), core_dumped: core_dumped }
+      log_tags = { exit_signal: normalize_remote_text(options.redact(signal)), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
       klogger.info 'Exited', **log_tags
     end
