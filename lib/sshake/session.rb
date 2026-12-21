@@ -302,22 +302,25 @@ module SSHake
 
       started = false
       block_error = nil
-      klogger.group(**tags) do
-        started = true
-        begin
-          yield
-        rescue Exception => e # rubocop:disable Lint/RescueException
-          block_error = e
-          raise
+      begin
+        klogger.group(**tags) do
+          started = true
+          begin
+            yield
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            block_error = e
+            raise
+          end
         end
+      rescue StandardError => e
+        # Only logger errors are handled here; the block's own error is raised.
+        raise if e.equal?(block_error)
+
+        warn_log_failure(e)
+        raise block_error if block_error
+
+        yield unless started
       end
-    rescue StandardError => e
-      raise if e.equal?(block_error)
-
-      warn_log_failure(e)
-      raise block_error if block_error
-
-      yield unless started
     end
 
     # Best effort: stderr may itself be closed or broken.

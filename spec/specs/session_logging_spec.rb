@@ -220,6 +220,16 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.stdout).to eq 'ok'
       expect(exec_request_count).to eq 1
     end
+
+    it 'raises an error from the command without warning or running it again' do
+      session.klogger = nil
+
+      expect do
+        expect { execute_with([-> (_ch) { raise IOError, 'connection lost' }]) }
+          .to raise_error(IOError, 'connection lost')
+      end.not_to output.to_stderr
+      expect(exec_request_count).to eq 1
+    end
   end
 
   context 'when the logger fails to open its group' do
