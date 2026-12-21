@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'sshake/redaction'
+require 'sshake/text'
 
 module SSHake
 
@@ -37,7 +38,7 @@ module SSHake
     # to UTF-8: channel output arrives as binary strings, so mixing it with
     # UTF-8 text such as the command can raise Encoding::CompatibilityError.
     def text(value)
-      Redaction.redact(value.to_s, @redactions).force_encoding(Encoding::UTF_8).scrub
+      Text.utf8(Redaction.redact(value.to_s, @redactions))
     end
 
   end

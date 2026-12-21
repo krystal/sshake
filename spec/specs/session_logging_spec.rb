@@ -1,0 +1,126 @@
+# frozen_string_literal: true
+
+require 'json'
+require 'stringio'
+require 'spec_helper'
+require 'sshake/session'
+require 'support/fake_ssh_connection'
+
+# Net::SSH delivers channel data as binary (ASCII-8BIT) strings. Logging those
+# bytes as they are breaks Klogger's formatters: the JSON formatter raises
+# JSON::GeneratorError for bytes that aren't valid UTF-8 (and, with json 3, for
+# any non-ASCII binary string), and the go formatter raises
+# Encoding::CompatibilityError when a line also holds non-ASCII UTF-8 text.
+describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
+  let(:log) { StringIO.new }
+  let(:formatter) { :json }
+  let(:host) { 'host.example.com' }
+  let(:session) do
+    described_class.new(host, 'user', klogger: Klogger.new(:ssh, destination: log, formatter: formatter))
+  end
+  let(:fake) { SSHakeSpecSupport::FakeSSHConnection }
+
+  # "café" in Latin-1, which is not valid UTF-8
+  let(:latin1) { "caf\xE9".b }
+  # "café" in UTF-8, as Net::SSH delivers it
+  let(:utf8_as_binary) { "caf\xC3\xA9".b }
+
+  def execute_with(steps, options = nil, command = 'some-command')
+    @connection = fake.new(steps)
+    allow(Net::SSH).to receive(:start).and_return(@connection)
+    session.execute(command, options)
+  end
+
+  def stdout_step(data)
+    -> (ch) { ch.do_data(data) }
+  end
+
+  def stderr_step(data)
+    -> (ch) { ch.do_extended_data(1, data) }
+  end
+
+  def log_lines
+    log.string.each_line.map { |line| JSON.parse(line) }
+  end
+
+  def log_messages
+    log_lines.map { |line| line['message'] }
+  end
+
+  # The command string of the exec request sent to the server
+  def sent_command
+    message = @connection.sent.first
+    buffer = Net::SSH::Buffer.new(message.to_s)
+    buffer.read_byte
+    buffer.read_long
+    expect(buffer.read_string).to eq 'exec'
+    buffer.read_bool
+    buffer.read_string
+  end
+
+  context 'when stdout is not valid UTF-8' do
+    it 'returns the original bytes and logs a scrubbed copy' do
+      chunks = []
+      response = execute_with([stdout_step(latin1), fake.exit_status(0)], stdout: proc { |data| chunks << data })
+
+      expect(response.success?).to be true
+      expect(response.stdout.encoding).to eq Encoding::BINARY
+      expect(response.stdout.bytes).to eq latin1.bytes
+      expect(chunks.map(&:bytes)).to eq [latin1.bytes]
+      expect(log_messages).to include "[stdout] caf\uFFFD"
+    end
+  end
+
+  context 'when stdout is UTF-8 delivered as binary' do
+    it 'logs the text' do
+      response = execute_with([stdout_step("#{utf8_as_binary}\r\n"), fake.exit_status(0)])
+
+      expect(response.stdout.bytes).to eq "#{utf8_as_binary}\r\n".bytes
+      expect(log_messages).to include "[stdout] caf\u00e9"
+    end
+  end
+
+  context 'when stderr is not valid UTF-8' do
+    it 'returns the original bytes and logs a scrubbed copy' do
+      response = execute_with([stderr_step("#{latin1}\r\n"), fake.exit_status(1)])
+
+      expect(response.success?).to be false
+      expect(response.stderr.bytes).to eq "#{latin1}\n".bytes
+      expect(log_messages).to include "[stderr] caf\uFFFD"
+    end
+  end
+
+  context 'when the command is not valid UTF-8' do
+    it 'sends the original bytes and logs a scrubbed copy' do
+      command = "echo #{latin1}"
+      response = execute_with([fake.exit_status(0)], nil, command)
+
+      expect(sent_command.bytes).to eq command.bytes
+      expect(response.command.bytes).to eq command.bytes
+      executing = log_lines.find { |line| line['message'] == 'Executing command' }
+      expect(executing['command']).to eq "echo caf\uFFFD"
+    end
+  end
+
+  context 'when the exit signal error message is not valid UTF-8' do
+    it 'logs a scrubbed copy' do
+      execute_with([fake.exit_signal('TERM', error_message: "stopped: #{latin1}")])
+
+      exited = log_lines.find { |line| line['message'] == 'Exited' }
+      expect(exited['error_message']).to eq "stopped: caf\uFFFD"
+    end
+  end
+
+  context 'with the go formatter and a non-ASCII host' do
+    let(:formatter) { :go }
+    let(:host) { "h\u00f4te.example.com" }
+
+    it 'logs output that is not valid UTF-8' do
+      response = execute_with([stdout_step(latin1), stderr_step(utf8_as_binary), fake.exit_status(0)])
+
+      expect(response.success?).to be true
+      expect(log.string).to include "[stdout] caf\uFFFD"
+      expect(log.string).to include "[stderr] caf\u00e9"
+    end
+  end
+end

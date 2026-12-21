@@ -6,6 +6,7 @@ require 'timeout'
 require 'sshake/error'
 require 'sshake/response'
 require 'sshake/base_session'
+require 'sshake/text'
 
 module SSHake
   class Session < BaseSession
@@ -107,7 +108,7 @@ module SSHake
       connect unless connected?
 
       klogger.group(id: @id, host: @host) do
-        klogger.info 'Executing command', command: log_command, timeout: options.timeout
+        klogger.info 'Executing command', command: Text.utf8(log_command), timeout: options.timeout
 
         begin
           channel = nil
@@ -255,21 +256,13 @@ module SSHake
       core_dumped = data.read_bool
       # Redact the original bytes before converting to UTF-8, so a secret that
       # is not valid UTF-8 still matches and the log line stays valid UTF-8.
-      error_message = normalize_remote_text(options.redact(data.read_string))
+      error_message = Text.utf8(options.redact(data.read_string))
 
-      response.exit_signal = normalize_remote_text(signal)
+      response.exit_signal = Text.utf8(signal)
 
-      log_tags = { exit_signal: normalize_remote_text(options.redact(signal)), core_dumped: core_dumped }
+      log_tags = { exit_signal: Text.utf8(options.redact(signal)), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
       klogger.info 'Exited', **log_tags
-    end
-
-    # Remote text may hold bytes that are not valid UTF-8, which would break
-    # JSON log formatters.
-    def normalize_remote_text(text)
-      return nil if text.nil?
-
-      text.dup.force_encoding(Encoding::UTF_8).scrub
     end
 
     def warn_if_no_exit_status(response)
@@ -279,11 +272,13 @@ module SSHake
     end
 
     # Output is never logged for a command with redactions, as a secret may be
-    # split across chunks.
+    # split across chunks. Output is logged as a UTF-8 copy, as channel data is
+    # binary and may not be valid UTF-8. The response and callbacks get the
+    # original bytes.
     def log_output_chunk(stream, data, options)
       return unless options.log_output? && options.redactions.empty?
 
-      klogger.debug "[#{stream}] #{data.delete("\r").strip}"
+      klogger.debug "[#{stream}] #{Text.utf8(data).delete("\r").strip}"
     end
 
     def upload(file, data)

@@ -125,6 +125,8 @@ SSHake uses the [Klogger](https://github.com/krystal/klogger) gem to handle stru
 
 Note: this is a breaking change between v1 and v2 of SSHake. In v1 the logger was a simple plain Ruby logger.
 
+Logged commands and output are UTF-8 copies. Each sequence of bytes that isn't valid UTF-8, such as Latin-1 output, appears as U+FFFD (`�`). A multibyte character split across two chunks of output also shows as U+FFFD in the log. The response and the `stdout` and `stderr` callbacks always get the original bytes.
+
 ### Keeping secrets out of logs
 
 When a command carries a secret, pass it to `redact` (`r.redact` in the block, or `:redact` in the hash) and SSHake replaces it with `[FILTERED]` in:
