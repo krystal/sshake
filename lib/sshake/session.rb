@@ -306,7 +306,7 @@ module SSHake
     # group's tags. If the logger fails to open the group, the block runs
     # without it. If the logger fails to close the group, the block's work is
     # kept. Errors from the block itself are raised as usual, even when
-    # closing the group also fails.
+    # closing the group also fails. A timeout is raised, as in #log.
     def with_log_group(**tags)
       return yield if klogger.nil?
 
@@ -322,6 +322,8 @@ module SSHake
             raise
           end
         end
+      rescue Timeout::Error
+        raise
       rescue StandardError => e
         # Only logger errors are handled here; the block's own error is raised.
         raise if e.equal?(block_error)

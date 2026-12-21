@@ -210,10 +210,10 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 
-  # With a Fiber scheduler, timeout 0.6.0 and earlier deliver a command timeout
-  # as Timeout::Error, a StandardError, wherever the fiber is waiting, which
-  # may be a write to the log or to stderr.
-  context 'when a command timeout arrives while logging' do
+  # With a Fiber scheduler, timeout 0.6.0 and earlier deliver a timeout as
+  # Timeout::Error, a StandardError, wherever the fiber is waiting, which may
+  # be a write to the log or to stderr.
+  context 'when a timeout arrives while logging' do
     it 'reports the command as timed out' do
       allow(klogger).to receive(:debug).and_call_original
       allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(Timeout::Error)
@@ -233,6 +233,27 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       response = execute_with([stdout_step('ok'), fake.exit_status(0)])
 
       expect(response.timeout?).to be true
+    end
+
+    it "raises a caller's timeout that arrives while the logger opens its group, without running the command" do
+      allow(klogger).to receive(:group).and_raise(Timeout::Error)
+
+      expect do
+        expect { execute_with([fake.exit_status(0)]) }.to raise_error(Timeout::Error)
+      end.not_to output.to_stderr
+      expect(exec_request_count).to eq 0
+    end
+
+    it "raises a caller's timeout that arrives while the logger closes its group" do
+      allow(klogger).to receive(:group) do |&block|
+        block.call
+        raise Timeout::Error
+      end
+
+      expect do
+        expect { execute_with([fake.exit_status(0)]) }.to raise_error(Timeout::Error)
+      end.not_to output.to_stderr
+      expect(exec_request_count).to eq 1
     end
   end
 
