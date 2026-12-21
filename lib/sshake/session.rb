@@ -79,7 +79,7 @@ module SSHake
         @session.close
         log :debug, 'Connection closed', id: @id, host: @host
       rescue StandardError => e
-        log_disconnect_error(e)
+        log_error(e, 'Connection not closed')
         nil
       end
       @session = nil
@@ -265,14 +265,19 @@ module SSHake
       log :info, 'Exited', **log_tags
     end
 
-    # The message may hold text from the server, such as a disconnect reason.
+    # Log an error with the fields Klogger#exception uses. Its message may hold
+    # text from the server, such as the reason a server gave for disconnecting.
     # Frames are converted before joining, as joining strings in different
-    # encodings can raise.
-    def log_disconnect_error(error)
-      log :error, 'Connection not closed',
+    # encodings can raise. Reading the error's fields is guarded too, so this
+    # never raises.
+    def log_error(error, message, **tags)
+      log :error, message,
           exception: error.class.name,
           exception_message: error.message,
-          backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n")
+          backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n"),
+          **tags
+    rescue StandardError => e
+      warn_log_failure(e)
     end
 
     # Log through klogger without letting logging make the caller fail.
@@ -359,11 +364,7 @@ module SSHake
       connect unless connected?
       yield @session.sftp
     rescue StandardError => e
-      begin
-        klogger.exception(e, 'Failed to remove temporary file', id: @id, host: @host, path: path)
-      rescue StandardError
-        nil
-      end
+      log_error(e, 'Failed to remove temporary file', id: @id, host: @host, path: path)
     end
 
   end

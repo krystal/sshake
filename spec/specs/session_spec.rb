@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require 'json'
 require 'stringio'
 require 'spec_helper'
 require 'sshake/session'
@@ -250,6 +251,32 @@ describe SSHake::Session, '#write_data without a server' do
 
       expect(session.write_data('/etc/example', 'data')).to be true
       expect(log.string).to include 'rmdir failed'
+    end
+
+    it 'logs a removal failure whose message is not valid UTF-8' do
+      json_log = StringIO.new
+      session.klogger = Klogger.new(:ssh, destination: json_log, formatter: :json)
+      allow(sftp).to receive(:rmdir!).and_raise(RuntimeError, "rmdir failed: caf\xE9".b)
+
+      expect(session.write_data('/etc/example', 'data')).to be true
+      error = json_log.string.each_line.map { |line| JSON.parse(line) }.find { |line| line['severity'] == 'error' }
+      expect(error).to include(
+        'message' => 'Failed to remove temporary file',
+        'exception' => 'RuntimeError',
+        'exception_message' => "rmdir failed: caf\uFFFD",
+        'path' => staging_dir
+      )
+    end
+
+    it 'still returns true when the removal error cannot be read' do
+      error = RuntimeError.new('rmdir failed')
+      allow(error).to receive(:message).and_raise(ArgumentError, 'unreadable')
+      allow(sftp).to receive(:rmdir!).and_raise(error)
+
+      result = nil
+      expect { result = session.write_data('/etc/example', 'data') }
+        .to output(/SSHake could not log \(ArgumentError\): unreadable/).to_stderr
+      expect(result).to be true
     end
 
     it 'evaluates an options block exactly once' do
