@@ -223,10 +223,10 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
 
     it 'raises an error from the command without warning or running it again' do
       session.klogger = nil
+      error = IOError.new('connection lost')
 
       expect do
-        expect { execute_with([-> (_ch) { raise IOError, 'connection lost' }]) }
-          .to raise_error(IOError, 'connection lost')
+        expect { execute_with([-> (_ch) { raise error }]) }.to raise_error(be(error))
       end.not_to output.to_stderr
       expect(exec_request_count).to eq 1
     end
@@ -261,11 +261,12 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
   end
 
   context 'when the command fails inside the logger group' do
-    let(:failing_step) { -> (_ch) { raise IOError, 'connection lost' } }
+    let(:error) { IOError.new('connection lost') }
+    let(:failing_step) { -> (_ch) { raise error } }
 
     it 'raises the error without a warning or running the command again' do
       expect do
-        expect { execute_with([failing_step]) }.to raise_error(IOError, 'connection lost')
+        expect { execute_with([failing_step]) }.to raise_error(be(error))
       end.not_to output.to_stderr
       expect(exec_request_count).to eq 1
     end
@@ -278,7 +279,7 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       end
 
       expect { execute_with([failing_step]) }
-        .to raise_error(IOError, 'connection lost')
+        .to raise_error(be(error))
         .and output(/SSHake could not log \(IOError\): group failed/).to_stderr
       expect(exec_request_count).to eq 1
     end
