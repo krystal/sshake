@@ -25,6 +25,11 @@ describe SSHake::Text do
       expect(described_class.utf8('k3y'.encode(Encoding::UTF_16LE))).to eq 'k3y'
     end
 
+    it 'reads a string that is not valid in its own encoding as UTF-8' do
+      # Under LANG=C, strings read from files are labelled US-ASCII
+      expect(described_class.utf8("caf\xC3\xA9".dup.force_encoding(Encoding::US_ASCII))).to eq "caf\u00e9"
+    end
+
     it 'scrubs a string that has no converter to UTF-8' do
       result = described_class.utf8("caf\xE9".dup.force_encoding(Encoding::UTF_7))
       expect(result).to eq "caf\uFFFD"

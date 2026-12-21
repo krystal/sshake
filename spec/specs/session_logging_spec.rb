@@ -211,13 +211,13 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
   end
 
   context 'when there is no logger' do
-    it 'warns and runs the command once' do
+    it 'runs the command once without logging or warning' do
       session.klogger = nil
       response = nil
 
-      expect { response = execute_with([fake.exit_status(0)]) }
-        .to output(/SSHake could not log \(NoMethodError\)/).to_stderr
+      expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)]) }.not_to output.to_stderr
       expect(response.success?).to be true
+      expect(response.stdout).to eq 'ok'
       expect(exec_request_count).to eq 1
     end
   end
@@ -251,9 +251,25 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
   end
 
   context 'when the command fails inside the logger group' do
-    it 'raises the error without running the command again' do
-      expect { execute_with([-> (_ch) { raise IOError, 'connection lost' }]) }
+    let(:failing_step) { -> (_ch) { raise IOError, 'connection lost' } }
+
+    it 'raises the error without a warning or running the command again' do
+      expect do
+        expect { execute_with([failing_step]) }.to raise_error(IOError, 'connection lost')
+      end.not_to output.to_stderr
+      expect(exec_request_count).to eq 1
+    end
+
+    it 'raises the error when the logger also fails to close its group' do
+      allow(klogger).to receive(:group) do |&block|
+        block.call
+      ensure
+        raise IOError, 'group failed'
+      end
+
+      expect { execute_with([failing_step]) }
         .to raise_error(IOError, 'connection lost')
+        .and output(/SSHake could not log \(IOError\): group failed/).to_stderr
       expect(exec_request_count).to eq 1
     end
   end

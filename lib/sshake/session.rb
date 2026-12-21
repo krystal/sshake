@@ -281,8 +281,11 @@ module SSHake
     # Callers redact first, so redaction sees the original bytes. Any other
     # logger error, such as from a formatter, is reported with Kernel.warn, as
     # Klogger does for its destinations. The interrupt from Timeout.timeout is
-    # not a StandardError, so command timeouts are not caught here.
+    # not a StandardError, so command timeouts are not caught here. With no
+    # logger, nothing is logged.
     def log(level, message, **tags)
+      return if klogger.nil?
+
       tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
       klogger.public_send(level, Text.utf8(message), **tags)
     rescue StandardError => e
@@ -292,19 +295,28 @@ module SSHake
     # Run the block once inside a klogger group, so its log lines carry the
     # group's tags. If the logger fails to open the group, the block runs
     # without it. If the logger fails to close the group, the block's work is
-    # kept. Errors from the block itself are raised as usual.
+    # kept. Errors from the block itself are raised as usual, even when
+    # closing the group also fails.
     def with_log_group(**tags)
+      return yield if klogger.nil?
+
       started = false
-      finished = false
+      block_error = nil
       klogger.group(**tags) do
         started = true
-        yield
-        finished = true
+        begin
+          yield
+        rescue Exception => e # rubocop:disable Lint/RescueException
+          block_error = e
+          raise
+        end
       end
     rescue StandardError => e
-      raise if started && !finished
+      raise if e.equal?(block_error)
 
       warn_log_failure(e)
+      raise block_error if block_error
+
       yield unless started
     end
 
@@ -324,8 +336,8 @@ module SSHake
 
     # Output is never logged for a command with redactions, as a secret may be
     # split across chunks. The data is converted before the "\r" is removed,
-    # as String#delete raises on invalid UTF-8. The response and callbacks get
-    # the original bytes.
+    # as String#delete raises on invalid UTF-8. Only the logged copy is
+    # converted.
     def log_output_chunk(stream, data, options)
       return unless options.log_output? && options.redactions.empty?
 
