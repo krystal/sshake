@@ -79,7 +79,7 @@ module SSHake
         @session.close
         klogger.debug 'Connection closed', id: @id, host: @host
       rescue StandardError => e
-        logger.exception(e, 'Connection not closed')
+        log_disconnect_error(e)
         nil
       end
       @session = nil
@@ -263,6 +263,14 @@ module SSHake
       log_tags = { exit_signal: Text.utf8(options.redact(signal)), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
       klogger.info 'Exited', **log_tags
+    end
+
+    # The message may hold text from the server, such as a disconnect reason.
+    def log_disconnect_error(error)
+      klogger.error 'Connection not closed',
+                    exception: error.class.name,
+                    exception_message: Text.utf8(error.message),
+                    backtrace: error.backtrace&.first(4)&.join("\n")
     end
 
     def warn_if_no_exit_status(response)

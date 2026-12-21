@@ -124,3 +124,26 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 end
+
+describe SSHake::Session, '#disconnect' do
+  let(:log) { StringIO.new }
+  let(:session) do
+    described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: log, formatter: :json))
+  end
+
+  it 'logs an error that closing the connection raises, with a scrubbed message' do
+    connection = double('Net::SSH session')
+    allow(connection).to receive(:close).and_raise(Net::SSH::Disconnect, "disconnected: caf\xE9".b)
+    allow(Net::SSH).to receive(:start).and_return(connection)
+    session.connect
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+    error = log.string.each_line.map { |line| JSON.parse(line) }.find { |line| line['severity'] == 'error' }
+    expect(error).to include(
+      'message' => 'Connection not closed',
+      'exception' => 'Net::SSH::Disconnect',
+      'exception_message' => "disconnected: caf\uFFFD"
+    )
+  end
+end
