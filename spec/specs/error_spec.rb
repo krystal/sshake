@@ -28,4 +28,10 @@ describe SSHake::ExecutionError do
     expect(error.response.command).to eq 'deploy --token s3cr3t-token'
     expect(error.response.stderr).to eq 'bad token s3cr3t-token'
   end
+
+  it 'redacts a secret in binary stderr before converting it to UTF-8' do
+    response.stderr = "bad key k\xFFey\n".b
+    error = described_class.new(response, redactions: ["k\xFFey".b])
+    expect(error.message).to include "(stderr: bad key [FILTERED]\n)"
+  end
 end

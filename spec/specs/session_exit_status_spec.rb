@@ -189,4 +189,28 @@ describe SSHake::Session, '#execute exit status handling' do
         end
     end
   end
+
+  context 'with redact' do
+    let(:secret) { 's3cr3t-token' }
+
+    it 'redacts the exit-signal error message and signal name in the log' do
+      response = execute_with([fake.exit_signal('TERM', error_message: "killed holding #{secret}")],
+                              redact: [secret, 'TERM'])
+      expect(exit_log_lines.first).to include('exit_signal' => '[FILTERED]',
+                                              'error_message' => 'killed holding [FILTERED]')
+      expect(log.string).not_to include secret
+      expect(response.exit_signal).to eq 'TERM'
+    end
+
+    it 'redacts binary stderr and the signal name in the raised error message' do
+      stderr = "bad #{secret} \xC3\xA9\xFF\n".b
+      steps = [stderr_step(stderr), fake.exit_signal('KILL')]
+      expect { execute_with(steps, redact: [secret, 'KILL'], raise_on_error: true) }
+        .to raise_error(SSHake::ExecutionError) do |e|
+          expect(e.message).to include "(stderr: bad [FILTERED] \u00E9\uFFFD\n) (exit signal: [FILTERED])"
+          expect(e.message).not_to include secret
+          expect(e.response.stderr).to eq stderr
+        end
+    end
+  end
 end
