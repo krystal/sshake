@@ -209,8 +209,10 @@ module SSHake
       created = nil
       moved = false
       begin
-        @session.sftp.mkdir!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
+        # The server may create the directory even if the mkdir then fails or
+        # is interrupted, and rmdir only removes it while it is empty
         created = :directory
+        @session.sftp.mkdir!(staging_dir, permissions: STAGING_DIRECTORY_MODE)
         # The server's umask applies to the mkdir and the open, and can only
         # narrow their modes, so set each one exactly before relying on it
         @session.sftp.setstat!(staging_dir, permissions: STAGING_DIRECTORY_MODE)

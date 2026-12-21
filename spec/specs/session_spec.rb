@@ -448,15 +448,24 @@ describe SSHake::Session, '#write_data without a server' do
       expect(sftp_calls).to eq [[:mkdir!, staging_dir, { permissions: 0o700 }], [:rmdir!, staging_dir]]
     end
 
-    it 'removes nothing when creating the staging directory fails' do
-      error = Net::SFTP::StatusException.new(Net::SFTP::Response.new(nil, code: 4))
-      allow(sftp).to receive(:mkdir!).and_raise(error)
-      expect(file_factory).not_to receive(:open)
-      expect(session).not_to receive(:execute)
-      expect(sftp).not_to receive(:remove!)
-      expect(sftp).not_to receive(:rmdir!)
+    # The server may have created the directory before the mkdir failed or
+    # was interrupted, and its name is random, so it is removed
+    [
+      ['fails', Net::SFTP::StatusException.new(Net::SFTP::Response.new(nil, code: 4))],
+      ['is interrupted', Interrupt.new]
+    ].each do |label, error|
+      it "removes only the staging directory when creating it #{label}" do
+        staging_path = nil
+        allow(sftp).to receive(:mkdir!) do |path, *|
+          staging_path = path
+          raise error
+        end
+        expect(file_factory).not_to receive(:open)
+        expect(session).not_to receive(:execute)
 
-      expect { session.write_data('/etc/example', 'data') }.to raise_error(error)
+        expect { session.write_data('/etc/example', 'data') }.to raise_error(error)
+        expect(sftp_calls).to eq [[:rmdir!, staging_path]]
+      end
     end
   end
 end
