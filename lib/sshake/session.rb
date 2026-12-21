@@ -56,7 +56,7 @@ module SSHake
     #
     # @return [void]
     def connect
-      klogger.debug 'Connecting', id: @id, host: @host, user: @user, port: @session_options[:port] || 22
+      log :debug, 'Connecting', id: @id, host: @host, user: @user, port: @session_options[:port] || 22
       @session = Net::SSH.start(@host, user, **@session_options)
       true
     end
@@ -75,9 +75,9 @@ module SSHake
       return false if @session.nil?
 
       begin
-        klogger.debug 'Closing connection', id: @id, host: @host
+        log :debug, 'Closing connection', id: @id, host: @host
         @session.close
-        klogger.debug 'Connection closed', id: @id, host: @host
+        log :debug, 'Connection closed', id: @id, host: @host
       rescue StandardError => e
         log_disconnect_error(e)
         nil
@@ -88,9 +88,9 @@ module SSHake
 
     # Kill the underlying connection
     def kill!
-      klogger.debug 'Attemping to shutdown', id: @id, host: @host
+      log :debug, 'Attemping to shutdown', id: @id, host: @host
       @session.shutdown!
-      klogger.debug 'Shutdown success', id: @id, host: @host
+      log :debug, 'Shutdown success', id: @id, host: @host
       @session = nil
     end
 
@@ -107,8 +107,8 @@ module SSHake
       response.command = log_command
       connect unless connected?
 
-      klogger.group(id: @id, host: @host) do
-        klogger.info 'Executing command', command: Text.utf8(log_command), timeout: options.timeout
+      klogger.group(id: @id, host: Text.utf8(@host)) do
+        log :info, 'Executing command', command: log_command, timeout: options.timeout
 
         begin
           channel = nil
@@ -123,7 +123,7 @@ module SSHake
                 ch.send_data(options.stdin) if options.stdin
 
                 if options.file_to_stream.nil? && options.sudo_password.nil?
-                  klogger.debug 'Sending EOF to channel'
+                  log :debug, 'Sending EOF to channel'
                   ch.eof!
                 end
 
@@ -138,11 +138,11 @@ module SSHake
                   options.stderr&.call(data)
                   log_output_chunk(:stderr, data, options)
                   if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
-                    klogger.debug 'Sending sudo password', length: options.sudo_password.length
+                    log :debug, 'Sending sudo password', length: options.sudo_password.length
                     ch.send_data "#{options.sudo_password}\n"
 
                     if options.file_to_stream.nil?
-                      klogger.debug 'Sending EOF after password'
+                      log :debug, 'Sending EOF after password'
                       ch.eof!
                     end
                   end
@@ -150,7 +150,7 @@ module SSHake
 
                 ch.on_request('exit-status') do |_, data|
                   response.exit_code = data.read_long&.to_i
-                  klogger.info 'Exited', exit_code: response.exit_code
+                  log :info, 'Exited', exit_code: response.exit_code
                 end
 
                 ch.on_request('exit-signal') do |_, data|
@@ -176,7 +176,7 @@ module SSHake
             channel.wait
           end
         rescue Timeout::Error
-          klogger.debug 'Command timed out'
+          log :debug, 'Command timed out'
           kill!
           response.timeout!
         else
@@ -262,31 +262,48 @@ module SSHake
 
       log_tags = { exit_signal: Text.utf8(options.redact(signal)), core_dumped: core_dumped }
       log_tags[:error_message] = error_message unless error_message.nil? || error_message.empty?
-      klogger.info 'Exited', **log_tags
+      log :info, 'Exited', **log_tags
     end
 
     # The message may hold text from the server, such as a disconnect reason.
+    # Frames are converted before joining, as joining strings in different
+    # encodings can raise.
     def log_disconnect_error(error)
-      klogger.error 'Connection not closed',
-                    exception: error.class.name,
-                    exception_message: Text.utf8(error.message),
-                    backtrace: error.backtrace&.first(4)&.join("\n")
+      log :error, 'Connection not closed',
+          exception: error.class.name,
+          exception_message: error.message,
+          backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n")
+    end
+
+    # Log through klogger without letting logging make the caller fail.
+    # Channel data is binary and may not be valid UTF-8, which log formatters
+    # reject, so the message and String tags are logged as UTF-8 copies.
+    # Callers redact first, so redaction sees the original bytes. Any other
+    # logger error, such as from a formatter, is reported with Kernel.warn, as
+    # Klogger does for its destinations. The interrupt from Timeout.timeout is
+    # not a StandardError, so command timeouts are not caught here.
+    def log(level, message, **tags)
+      tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
+      klogger.public_send(level, Text.utf8(message), **tags)
+    rescue StandardError => e
+      Kernel.warn "SSHake could not log (#{e.class}): #{Text.utf8(e.message)}"
+      nil
     end
 
     def warn_if_no_exit_status(response)
       return unless response.exit_code.nil? && response.exit_signal.nil?
 
-      klogger.warn 'Channel closed without an exit status or signal'
+      log :warn, 'Channel closed without an exit status or signal'
     end
 
     # Output is never logged for a command with redactions, as a secret may be
-    # split across chunks. Output is logged as a UTF-8 copy, as channel data is
-    # binary and may not be valid UTF-8. The response and callbacks get the
-    # original bytes.
+    # split across chunks. The data is converted before the "\r" is removed,
+    # as String#delete raises on invalid UTF-8. The response and callbacks get
+    # the original bytes.
     def log_output_chunk(stream, data, options)
       return unless options.log_output? && options.redactions.empty?
 
-      klogger.debug "[#{stream}] #{Text.utf8(data).delete("\r").strip}"
+      log :debug, "[#{stream}] #{Text.utf8(data).delete("\r").strip}"
     end
 
     def upload(file, data)

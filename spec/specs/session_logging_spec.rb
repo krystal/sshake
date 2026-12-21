@@ -15,9 +15,8 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
   let(:log) { StringIO.new }
   let(:formatter) { :json }
   let(:host) { 'host.example.com' }
-  let(:session) do
-    described_class.new(host, 'user', klogger: Klogger.new(:ssh, destination: log, formatter: formatter))
-  end
+  let(:klogger) { Klogger.new(:ssh, destination: log, formatter: formatter) }
+  let(:session) { described_class.new(host, 'user', klogger: klogger) }
   let(:fake) { SSHakeSpecSupport::FakeSSHConnection }
 
   # "café" in Latin-1, which is not valid UTF-8
@@ -82,10 +81,13 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
 
   context 'when stderr is not valid UTF-8' do
     it 'returns the original bytes and logs a scrubbed copy' do
-      response = execute_with([stderr_step("#{latin1}\r\n"), fake.exit_status(1)])
+      chunks = []
+      steps = [stderr_step("#{latin1}\r\n"), fake.exit_status(1)]
+      response = execute_with(steps, stderr: proc { |data| chunks << data })
 
       expect(response.success?).to be false
       expect(response.stderr.bytes).to eq "#{latin1}\n".bytes
+      expect(chunks.map(&:bytes)).to eq ["#{latin1}\r\n".bytes]
       expect(log_messages).to include "[stderr] caf\uFFFD"
     end
   end
@@ -99,6 +101,17 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.command.bytes).to eq command.bytes
       executing = log_lines.find { |line| line['message'] == 'Executing command' }
       expect(executing['command']).to eq "echo caf\uFFFD"
+    end
+  end
+
+  context 'when the command has a secret and bytes that are not valid UTF-8' do
+    it 'logs the redacted command as UTF-8' do
+      command = "deploy #{latin1} s3cr3t-token"
+      execute_with([fake.exit_status(0)], { redact: 's3cr3t-token' }, command)
+
+      expect(sent_command.bytes).to eq command.bytes
+      executing = log_lines.find { |line| line['message'] == 'Executing command' }
+      expect(executing['command']).to eq "deploy caf\uFFFD [FILTERED]"
     end
   end
 
@@ -123,6 +136,35 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(log.string).to include "[stderr] caf\u00e9"
     end
   end
+
+  context 'with the go formatter and a host given as binary' do
+    let(:formatter) { :go }
+    let(:host) { "h\xC3\xB4te.example.com".b }
+
+    it 'logs output that is not ASCII' do
+      response = execute_with([stdout_step(utf8_as_binary), fake.exit_status(0)])
+
+      expect(response.success?).to be true
+      expect(log.string).to include "[stdout] caf\u00e9"
+      expect(log.string).to include "host=h\u00f4te.example.com"
+    end
+  end
+
+  context 'when the logger raises' do
+    # A logger tag that SSHake doesn't control, which the JSON formatter
+    # rejects on every line
+    let(:klogger) { Klogger.new(:ssh, destination: log, formatter: :json, tags: { app: latin1 }) }
+
+    it 'warns and still runs the command' do
+      response = nil
+      expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)]) }
+        .to output(/SSHake could not log \(JSON::GeneratorError\)/).to_stderr
+
+      expect(response.success?).to be true
+      expect(response.stdout).to eq 'ok'
+      expect(log.string).to be_empty
+    end
+  end
 end
 
 describe SSHake::Session, '#disconnect' do
@@ -132,8 +174,11 @@ describe SSHake::Session, '#disconnect' do
   end
 
   it 'logs an error that closing the connection raises, with a scrubbed message' do
+    error = Net::SSH::Disconnect.new("disconnected: caf\xE9".b)
+    # Frames in different encodings, which can't be joined as they are
+    error.set_backtrace(["caf\xE9.rb:1".b, "h\u00f4te.rb:2"])
     connection = double('Net::SSH session')
-    allow(connection).to receive(:close).and_raise(Net::SSH::Disconnect, "disconnected: caf\xE9".b)
+    allow(connection).to receive(:close).and_raise(error)
     allow(Net::SSH).to receive(:start).and_return(connection)
     session.connect
 
@@ -143,7 +188,8 @@ describe SSHake::Session, '#disconnect' do
     expect(error).to include(
       'message' => 'Connection not closed',
       'exception' => 'Net::SSH::Disconnect',
-      'exception_message' => "disconnected: caf\uFFFD"
+      'exception_message' => "disconnected: caf\uFFFD",
+      'backtrace' => "caf\uFFFD.rb:1\nh\u00f4te.rb:2"
     )
   end
 end
