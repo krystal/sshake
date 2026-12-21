@@ -107,7 +107,7 @@ module SSHake
       response.command = log_command
       connect unless connected?
 
-      klogger.group(id: @id, host: Text.utf8(@host)) do
+      with_log_group(id: @id, host: Text.utf8(@host)) do
         log :info, 'Executing command', command: log_command, timeout: options.timeout
 
         begin
@@ -286,7 +286,33 @@ module SSHake
       tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
       klogger.public_send(level, Text.utf8(message), **tags)
     rescue StandardError => e
-      Kernel.warn "SSHake could not log (#{e.class}): #{Text.utf8(e.message)}"
+      warn_log_failure(e)
+    end
+
+    # Run the block once inside a klogger group, so its log lines carry the
+    # group's tags. If the logger fails to open the group, the block runs
+    # without it. If the logger fails to close the group, the block's work is
+    # kept. Errors from the block itself are raised as usual.
+    def with_log_group(**tags)
+      started = false
+      finished = false
+      klogger.group(**tags) do
+        started = true
+        yield
+        finished = true
+      end
+    rescue StandardError => e
+      raise if started && !finished
+
+      warn_log_failure(e)
+      yield unless started
+    end
+
+    # Best effort: stderr may itself be closed or broken.
+    def warn_log_failure(error)
+      Kernel.warn "SSHake could not log (#{error.class}): #{Text.utf8(error.message)}"
+      nil
+    rescue StandardError
       nil
     end
 

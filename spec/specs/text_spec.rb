@@ -20,6 +20,17 @@ describe SSHake::Text do
       expect(described_class.utf8(value)).not_to equal value
     end
 
+    it 'converts a string in another encoding' do
+      expect(described_class.utf8("caf\u00e9".encode(Encoding::ISO_8859_1))).to eq "caf\u00e9"
+      expect(described_class.utf8('k3y'.encode(Encoding::UTF_16LE))).to eq 'k3y'
+    end
+
+    it 'scrubs a string that has no converter to UTF-8' do
+      result = described_class.utf8("caf\xE9".dup.force_encoding(Encoding::UTF_7))
+      expect(result).to eq "caf\uFFFD"
+      expect(result.encoding).to eq Encoding::UTF_8
+    end
+
     it 'returns nil for nil' do
       expect(described_class.utf8(nil)).to be_nil
     end

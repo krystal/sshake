@@ -46,6 +46,10 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     log_lines.map { |line| line['message'] }
   end
 
+  def exec_request_count
+    @connection.sent_message_types.count { |_, request| request == 'exec' }
+  end
+
   # The command string of the exec request sent to the server
   def sent_command
     message = @connection.sent.first
@@ -79,6 +83,15 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 
+  context 'when a UTF-8 character is split across two chunks' do
+    it 'returns the whole character and logs each chunk scrubbed' do
+      response = execute_with([stdout_step("caf\xC3".b), stdout_step("\xA9!".b), fake.exit_status(0)])
+
+      expect(response.stdout.bytes).to eq utf8_as_binary.bytes + [33]
+      expect(log_messages).to include "[stdout] caf\uFFFD", "[stdout] \uFFFD!"
+    end
+  end
+
   context 'when stderr is not valid UTF-8' do
     it 'returns the original bytes and logs a scrubbed copy' do
       chunks = []
@@ -101,6 +114,17 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.command.bytes).to eq command.bytes
       executing = log_lines.find { |line| line['message'] == 'Executing command' }
       expect(executing['command']).to eq "echo caf\uFFFD"
+    end
+  end
+
+  context 'when the command is in another encoding' do
+    it 'sends the original bytes and logs the command converted to UTF-8' do
+      command = "echo caf\u00e9".encode(Encoding::ISO_8859_1)
+      execute_with([fake.exit_status(0)], nil, command)
+
+      expect(sent_command.bytes).to eq command.bytes
+      executing = log_lines.find { |line| line['message'] == 'Executing command' }
+      expect(executing['command']).to eq "echo caf\u00e9"
     end
   end
 
@@ -163,6 +187,74 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.success?).to be true
       expect(response.stdout).to eq 'ok'
       expect(log.string).to be_empty
+    end
+
+    it 'still runs the command when the warning cannot be written' do
+      allow(Kernel).to receive(:warn).and_raise(Errno::EPIPE)
+
+      response = execute_with([stdout_step('ok'), fake.exit_status(0)])
+
+      expect(response.success?).to be true
+      expect(Kernel).to have_received(:warn).at_least(:once)
+    end
+  end
+
+  context 'when the logger raises an exception that is not a StandardError' do
+    let(:interrupt) { Class.new(Exception) } # rubocop:disable Lint/InheritException
+
+    it 'does not rescue it' do
+      allow(klogger).to receive(:debug).and_call_original
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(interrupt)
+
+      expect { execute_with([stdout_step('ok'), fake.exit_status(0)]) }.to raise_error(interrupt)
+    end
+  end
+
+  context 'when there is no logger' do
+    it 'warns and runs the command once' do
+      session.klogger = nil
+      response = nil
+
+      expect { response = execute_with([fake.exit_status(0)]) }
+        .to output(/SSHake could not log \(NoMethodError\)/).to_stderr
+      expect(response.success?).to be true
+      expect(exec_request_count).to eq 1
+    end
+  end
+
+  context 'when the logger fails to open its group' do
+    it 'runs the command once and logs without the group' do
+      allow(klogger).to receive(:group).and_raise(IOError, 'group failed')
+      response = nil
+
+      expect { response = execute_with([fake.exit_status(0)]) }
+        .to output(/SSHake could not log \(IOError\): group failed/).to_stderr
+      expect(response.success?).to be true
+      expect(exec_request_count).to eq 1
+      expect(log_messages).to include 'Executing command', 'Exited'
+    end
+  end
+
+  context 'when the logger fails to close its group' do
+    it 'runs the command once and returns its response' do
+      allow(klogger).to receive(:group) do |&block|
+        block.call
+        raise IOError, 'group failed'
+      end
+      response = nil
+
+      expect { response = execute_with([fake.exit_status(0)]) }
+        .to output(/SSHake could not log \(IOError\): group failed/).to_stderr
+      expect(response.success?).to be true
+      expect(exec_request_count).to eq 1
+    end
+  end
+
+  context 'when the command fails inside the logger group' do
+    it 'raises the error without running the command again' do
+      expect { execute_with([-> (_ch) { raise IOError, 'connection lost' }]) }
+        .to raise_error(IOError, 'connection lost')
+      expect(exec_request_count).to eq 1
     end
   end
 end
