@@ -8,6 +8,11 @@ module SSHake
 
     FILTERED = '[FILTERED]'
 
+    # Encodings whose text starts with a byte order mark, so that part of it
+    # can't be converted by itself
+    BOM_ENCODINGS = [Encoding::UTF_16, Encoding::UTF_32].freeze
+    private_constant :BOM_ENCODINGS
+
     class << self
 
       # Turn the given values into a list of secrets, ignoring nil and blank
@@ -21,16 +26,15 @@ module SSHake
 
       # Return a copy of value with every secret replaced by FILTERED. Values
       # that aren't Strings are returned as they are. The given value is never
-      # modified, and a String value always gives a new String. Matching is
-      # on bytes, so no value or secret, whatever its encoding or however
-      # invalid, can raise.
+      # modified, and a String value always gives a new String. No value or
+      # secret, whatever its encoding or however invalid, can raise.
       #
       # SSHake converts what it logs and raises to UTF-8, which can turn bytes
       # that match no secret into one, such as when a UTF-8 secret is in an
       # ISO-8859-1 command. Text in another encoding is therefore converted
-      # first. If converting it would change a secret in it, the original bytes
-      # are redacted instead. Unless the value is binary, the result is always
-      # labelled UTF-8, so nothing converts it again.
+      # first, and returned as UTF-8. Anything else is matched on its bytes and
+      # keeps them, labelled UTF-8 unless it is binary, so nothing converts it
+      # again.
       #
       # @param [Object] value
       # @param [Array<String>] secrets
@@ -38,52 +42,81 @@ module SSHake
       def redact(value, secrets)
         return value unless value.is_a?(String)
 
-        pattern = pattern_for(secrets, value.encoding)
-        return value.dup if pattern.nil?
+        secrets = byte_forms(secrets, value.encoding)
+        return value.dup if secrets.empty?
 
-        text = convert(value, pattern) || value
+        text = redact_text(value, secrets) unless [Encoding::BINARY, Encoding::UTF_8].include?(value.encoding)
+        return text if text
+
         encoding = value.encoding == Encoding::BINARY ? Encoding::BINARY : Encoding::UTF_8
-        text.b.gsub(pattern, FILTERED).force_encoding(encoding)
+        value.b.gsub(pattern_for(secrets), FILTERED).force_encoding(encoding)
       end
 
       private
 
-      # The value's text in UTF-8, or nil if its original bytes should be
-      # redacted. Part of a secret can be converted together with the character
-      # next to it, such as when UTF-8 bytes are labelled GBK, and then no
-      # longer matches. Every secret stays whole if converting the matches and
-      # the text between them separately gives the same result.
-      def convert(value, pattern)
+      # Redact text in another encoding and convert it to UTF-8, or return nil if
+      # it isn't valid in that encoding with or without the secrets.
+      #
+      # Part of a secret can be converted together with the character next to
+      # it, such as when UTF-8 bytes are labelled GBK, and then no longer
+      # matches. Every secret stays whole if converting the matches and the text
+      # between them separately gives the same text. Otherwise the matches are
+      # replaced in the original bytes, and only the text between them is
+      # converted.
+      def redact_text(value, secrets)
+        pattern = pattern_for(secrets)
+        between = value.b.split(pattern, -1).each { |part| part.force_encoding(value.encoding) }
+        matches = value.b.scan(pattern).each { |match| match.force_encoding(value.encoding) }
+        converted = between.map { |part| Text.transcode(part) }
         text = Text.transcode(value)
-        return nil if text.nil?
+        return nil unless text || converted.all?
 
-        bytes = value.b
-        parts = bytes.split(pattern, -1).zip(bytes.scan(pattern)).flatten.compact
-        parts.map! { |part| Text.transcode(part.force_encoding(value.encoding)) }
-        text if parts.all? && parts.join == text
+        text_pattern = pattern_for(text_forms(secrets, value.encoding))
+        whole = converted.zip(matches.map { |match| Text.transcode(match) }).join
+        return text.gsub(text_pattern, FILTERED) if whole == text || (text && BOM_ENCODINGS.include?(value.encoding))
+
+        between.map { |part| convert_part(part).gsub(text_pattern, FILTERED) }.join(FILTERED)
+      end
+
+      # Text next to a secret that isn't valid in its encoding by itself is
+      # UTF-8 with the wrong label, or has lost part of a character to the match.
+      def convert_part(part)
+        utf8 = part.dup.force_encoding(Encoding::UTF_8)
+        Text.transcode(part) || (utf8 if utf8.valid_encoding?) ||
+          part.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
       end
 
       # A single pattern, longest first, so a replacement is never scanned
       # again within one pass and a secret containing another is replaced
       # whole. Redacting an already redacted value again can only replace
-      # more, so it never reveals a secret. Each secret's "\r"-stripped form
-      # is included as sshake strips "\r" from stderr. Secrets are made binary
-      # first so that no String operation depends on their encoding.
-      def pattern_for(secrets, encoding)
-        secrets = normalize(secrets).flat_map { |s| forms(s, encoding) }
-        secrets = (secrets + secrets.map { |s| s.delete("\r") }).reject(&:empty?)
-        return nil if secrets.empty?
-
-        Regexp.union(secrets.uniq.sort_by { |s| -s.bytesize })
+      # more, so it never reveals a secret.
+      def pattern_for(forms)
+        Regexp.union(forms.uniq.sort_by { |s| -s.bytesize })
       end
 
-      # The bytes a secret can have in a value with the given encoding: its
-      # own, those of its text in UTF-8 and in that encoding, and what the first
-      # two become when the value is converted to UTF-8.
-      def forms(secret, encoding)
-        text = Text.utf8(secret)
-        converted = [secret, text].map { |s| Text.utf8(s.dup.force_encoding(encoding)) }
-        [secret, text, encode(text, encoding), *converted].compact.map(&:b)
+      # The bytes the secrets can have in a value with the given encoding: their
+      # own, and those of their text in UTF-8 and in that encoding. Each one's
+      # "\r"-stripped form is included as sshake strips "\r" from stderr. They
+      # are binary so that no String operation depends on their encoding.
+      def byte_forms(secrets, encoding)
+        forms = normalize(secrets).flat_map do |secret|
+          text = Text.utf8(secret)
+          texts = [text, text.delete("\r")]
+          [secret.b, secret.b.delete("\r"), *texts, *texts.map { |t| encode(t, encoding) }]
+        end
+        forms.compact.map(&:b).reject(&:empty?)
+      end
+
+      # The text the given bytes can be in a value converted from the given
+      # encoding to UTF-8. All of it is valid UTF-8, so it can't match part of
+      # a character. Bytes that aren't text in that encoding are left out, as
+      # nothing but U+FFFD would match any other such bytes.
+      def text_forms(forms, encoding)
+        forms.flat_map do |bytes|
+          utf8 = bytes.dup.force_encoding(Encoding::UTF_8)
+          converted = Text.transcode(bytes.dup.force_encoding(encoding))
+          [(utf8 if utf8.valid_encoding?), (converted unless converted&.delete("\uFFFD")&.empty?)]
+        end.compact
       end
 
       def encode(text, encoding)

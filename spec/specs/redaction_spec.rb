@@ -117,6 +117,40 @@ describe SSHake::Redaction do
       end
     end
 
+    it 'does not replace part of a character in converted text' do
+      # © is the byte \xA9 in ISO-8859-1, and é ends with that byte in UTF-8
+      value = 'café123'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, ['©123'])).to eq 'café123'
+      expect(described_class.redact(value, ['©123'.encode(Encoding::ISO_8859_1)])).to eq 'café123'
+    end
+
+    it 'converts the text around a UTF-8 secret in another encoding' do
+      value = ('echo 日本語 '.encode(Encoding::EUC_JP).b + '秘密'.b).force_encoding(Encoding::EUC_JP)
+      expect(described_class.redact(value, %w[秘密])).to eq 'echo 日本語 [FILTERED]'
+    end
+
+    it 'keeps the text readable when a secret matches the last byte of a character' do
+      # The full-width space ends with the byte of @ in Windows-31J
+      value = "東京\u3000example.com".encode(Encoding::Windows_31J)
+      expect(described_class.redact(value, %w[@example.com])).to eq "東京\uFFFD[FILTERED]"
+    end
+
+    it "replaces a secret's form without carriage returns in another encoding" do
+      # The byte before the \r would join the one after it
+      value = 'あpassword1'.dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, ["あ\rpassword1"])).to eq '[FILTERED]'
+    end
+
+    it 'replaces a secret that is not the same once converted back to UTF-8' do
+      expect('£'.encode(Encoding::CP950).encode(Encoding::UTF_8)).not_to eq '£'
+      expect(described_class.redact('a pa£s'.encode(Encoding::CP950), %w[pa£s])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces every copy of a secret in text with a byte order mark' do
+      value = 'password foo password'.encode(Encoding::UTF_16)
+      expect(described_class.redact(value, %w[password])).to eq '[FILTERED] foo [FILTERED]'
+    end
+
     it 'does not leave text that a later conversion would turn into a secret' do
       # Not valid EUC-JP until the UTF-8 copy of the secret is replaced
       value = ('秘密'.encode(Encoding::EUC_JP).b + ' 秘密'.b).force_encoding(Encoding::EUC_JP)
