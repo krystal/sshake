@@ -38,6 +38,19 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     -> (ch) { ch.do_extended_data(1, data) }
   end
 
+  # A Fiber scheduler raises the error Timeout.timeout gives it in the waiting
+  # code. This keeps the first one, that of the outermost command, so an
+  # example can raise it at a chosen point.
+  # Net::SSH is stubbed, so nothing else uses the scheduler.
+  def stub_fiber_scheduler
+    scheduler = double('Fiber scheduler')
+    allow(scheduler).to receive(:timeout_after) do |sec, error, _message, &block|
+      @timeout_error ||= error
+      block.call(sec)
+    end
+    allow(Fiber).to receive(:current_scheduler).and_return(scheduler)
+  end
+
   def log_lines
     log.string.each_line.map { |line| JSON.parse(line) }
   end
@@ -48,6 +61,10 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
 
   def exec_request_count
     @connection.sent_message_types.count { |_, request| request == 'exec' }
+  end
+
+  def sent_eof?
+    @connection.sent_message_types.any? { |type, _| type == Net::SSH::Connection::Constants::CHANNEL_EOF }
   end
 
   # The command string of the exec request sent to the server
@@ -210,13 +227,12 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 
-  # With a Fiber scheduler, timeout 0.6.0 and earlier deliver a timeout as
-  # Timeout::Error, a StandardError, wherever the fiber is waiting, which may
-  # be a write to the log or to stderr.
-  context 'when a timeout arrives while logging' do
+  context 'when the command times out while logging' do
+    before { stub_fiber_scheduler }
+
     it 'reports the command as timed out' do
       allow(klogger).to receive(:debug).and_call_original
-      allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(Timeout::Error)
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')) { raise @timeout_error }
 
       response = nil
       expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)]) }.not_to output.to_stderr
@@ -225,35 +241,120 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(log_messages).to include 'Command timed out'
     end
 
-    it 'reports the command as timed out when it arrives while warning' do
+    it 'reports the command as timed out when it happens while warning' do
       allow(klogger).to receive(:debug).and_call_original
       allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(IOError, 'log closed')
-      allow(Kernel).to receive(:warn).and_raise(Timeout::Error)
+      allow(Kernel).to receive(:warn) { raise @timeout_error }
 
-      response = execute_with([stdout_step('ok'), fake.exit_status(0)])
-
-      expect(response.timeout?).to be true
+      expect(execute_with([stdout_step('ok'), fake.exit_status(0)]).timeout?).to be true
     end
+  end
 
-    it "raises a caller's timeout that arrives while the logger opens its group, without running the command" do
-      allow(klogger).to receive(:group).and_raise(Timeout::Error)
-
-      expect do
-        expect { execute_with([fake.exit_status(0)]) }.to raise_error(Timeout::Error)
-      end.not_to output.to_stderr
-      expect(exec_request_count).to eq 0
-    end
-
-    it "raises a caller's timeout that arrives while the logger closes its group" do
-      allow(klogger).to receive(:group) do |&block|
-        block.call
-        raise Timeout::Error
+  context 'when the command times out while a callback runs another command' do
+    it 'reports the outer command as timed out, not the inner one' do
+      stub_fiber_scheduler
+      inner_connection = fake.new([-> (_ch) { raise @timeout_error }])
+      inner_session = described_class.new('inner.example.com', 'user', klogger: klogger)
+      inner_response = nil
+      callback = proc do
+        allow(Net::SSH).to receive(:start).and_return(inner_connection)
+        inner_response = inner_session.execute('inner-command')
       end
 
-      expect do
-        expect { execute_with([fake.exit_status(0)]) }.to raise_error(Timeout::Error)
-      end.not_to output.to_stderr
-      expect(exec_request_count).to eq 1
+      response = execute_with([stdout_step('ok'), fake.exit_status(0)], stdout: callback)
+
+      expect(response.timeout?).to be true
+      expect(session.connected?).to be false
+      expect(inner_response).to be_nil
+      expect(inner_session.connected?).to be true
+    end
+  end
+
+  # Such as a logger that sends its lines over HTTP
+  context 'when the logger raises a timeout of its own' do
+    it 'warns and still runs the command' do
+      stub_fiber_scheduler
+      allow(klogger).to receive(:debug).and_call_original
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(Timeout::Error)
+
+      response = nil
+      expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)]) }
+        .to output(/SSHake could not log \(Timeout::Error\)/).to_stderr
+      expect(response.success?).to be true
+    end
+  end
+
+  # An interrupted command leaves its channel open, and Net::SSH handles the
+  # output still arriving on it the next time the session is used.
+  context 'when a command is interrupted before its output has all arrived' do
+    let(:late_steps) { [stdout_step('late s3cr3t'), stderr_step('late s3cr3t'), fake.exit_status(0)] }
+
+    [{ redact: 's3cr3t' }, { log_output: false }].each do |options|
+      it "ignores the late output, so a callback's error is not logged with it, given #{options.keys.first}" do
+        chunks = []
+        callback = proc do |data|
+          chunks << data
+          raise "unexpected output: #{data}"
+        end
+        expect { execute_with([stdout_step('first'), *late_steps], options.merge(stdout: callback, stderr: callback)) }
+          .to raise_error('unexpected output: first')
+
+        expect(session.disconnect).to be true
+        expect(log.string).not_to include('s3cr3t')
+        expect(log_messages).to include 'Connection closed'
+        expect(chunks).to eq ['first']
+        expect(@connection.channels).to be_empty
+      end
+    end
+
+    it 'still ends the input of a command interrupted before the server accepted it' do
+      interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+      @connection = fake.new(late_steps)
+      allow(Net::SSH).to receive(:start).and_return(@connection)
+      interrupted = false
+      allow(@connection).to receive(:loop).and_wrap_original do |original, &block|
+        # Interrupt the first wait once the exec request is sent
+        original.call do
+          if !interrupted && exec_request_count == 1
+            interrupted = true
+            raise interrupt
+          end
+
+          block.call
+        end
+      end
+      chunks = []
+      expect { session.execute('some-command', stdout: chunks.method(:<<)) }.to raise_error(interrupt)
+
+      expect(sent_eof?).to be false
+      session.disconnect
+      expect(sent_eof?).to be true
+      expect(chunks).to be_empty
+      expect(log.string).not_to include('late')
+    end
+
+    it 'still answers a sudo password prompt, so the command can finish' do
+      steps = [stdout_step('first'), stderr_step('[sshake-sudo-password]: '), fake.exit_status(0)]
+      options = { sudo: { user: 'root', password: 'hunter2' }, stdout: proc { raise 'stop' } }
+      expect { execute_with(steps, options) }.to raise_error('stop')
+
+      session.disconnect
+      expect(@connection.sent.map(&:to_s)).to include(end_with("hunter2\n"))
+      expect(sent_eof?).to be true
+    end
+
+    it 'still sends the rest of a file being streamed, so the command can finish' do
+      # More than the 1 MB sent before the output that interrupts the command
+      file = StringIO.new('x' * ((1024 * 1024) + 1))
+      expect { execute_with([stdout_step('first'), *late_steps], file_to_stream: file, stdout: proc { raise 'stop' }) }
+        .to raise_error('stop')
+
+      expect(file).not_to be_eof
+      expect(sent_eof?).to be false
+      session.disconnect
+      expect(file).to be_eof
+      expect(sent_eof?).to be true
+      expect(log.string).not_to include('late')
     end
   end
 
@@ -339,17 +440,22 @@ describe SSHake::Session, '#disconnect' do
     described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: log, formatter: :json))
   end
 
+  def connect_with_close_error(error)
+    @connection = double('Net::SSH session', shutdown!: nil)
+    allow(@connection).to receive(:close).and_raise(error)
+    allow(Net::SSH).to receive(:start).and_return(@connection)
+    session.connect
+  end
+
   it 'logs an error that closing the connection raises, with a scrubbed message' do
     error = Net::SSH::Disconnect.new("disconnected: caf\xE9".b)
     # Frames in different encodings, which can't be joined as they are
     error.set_backtrace(["caf\xE9.rb:1".b, "h\u00f4te.rb:2"])
-    connection = double('Net::SSH session')
-    allow(connection).to receive(:close).and_raise(error)
-    allow(Net::SSH).to receive(:start).and_return(connection)
-    session.connect
+    connect_with_close_error(error)
 
     expect(session.disconnect).to be true
     expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
     error = log.string.each_line.map { |line| JSON.parse(line) }.find { |line| line['severity'] == 'error' }
     expect(error).to include(
       'message' => 'Connection not closed',
@@ -359,13 +465,27 @@ describe SSHake::Session, '#disconnect' do
     )
   end
 
-  it "raises a caller's timeout that arrives while logging the error" do
-    connection = double('Net::SSH session')
-    allow(connection).to receive(:close).and_raise(Net::SSH::Disconnect)
-    allow(Net::SSH).to receive(:start).and_return(connection)
-    session.connect
-    allow(session.klogger).to receive(:error).and_raise(Timeout::Error)
+  it "raises a caller's timeout that arrives while closing, after shutting the connection down" do
+    connect_with_close_error(Timeout::Error)
 
     expect { session.disconnect }.to raise_error(Timeout::Error)
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
+  end
+
+  it 'keeps the connection when closing is interrupted, so it can still be killed' do
+    interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
+    connect_with_close_error(interrupt)
+
+    expect { session.disconnect }.to raise_error(interrupt)
+    expect(session.connected?).to be true
+  end
+
+  it 'still disconnects when the connection cannot be shut down either' do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection).to receive(:shutdown!).and_raise(IOError, 'closed stream')
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
   end
 end

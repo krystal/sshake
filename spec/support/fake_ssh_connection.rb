@@ -55,6 +55,13 @@ module SSHakeSpecSupport
     def shutdown!
     end
 
+    # Play what is left of any open channel, as Net::SSH handles what the
+    # server still sends. Net::SSH also marks each channel's end of input and
+    # closes it first, which this leaves out.
+    def close
+      loop { @channels.any? }
+    end
+
     def cleanup_channel(channel)
       @channels.delete(channel.local_id)
     end

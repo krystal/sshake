@@ -17,6 +17,15 @@ module SSHake
     # The mode of the private directory #write_data stages its file in
     STAGING_DIRECTORY_MODE = 0o700
 
+    # Interrupts a command that runs past its timeout. It isn't a
+    # StandardError, so code that handles its own errors while a command runs,
+    # such as logging or a callback, can't take it for one of them. Each
+    # command uses a subclass of its own, so that a command run by another
+    # command's callback can't take the other's timeout for its own.
+    class CommandTimeout < Exception # rubocop:disable Lint/InheritException
+    end
+    private_constant :CommandTimeout
+
     # The underlying net/ssh session
     #
     # @return [Net::SSH::Session]
@@ -79,8 +88,10 @@ module SSHake
         @session.close
         log :debug, 'Connection closed', id: @id, host: @host
       rescue StandardError => e
+        shutdown_session
+        raise if e.is_a?(Timeout::Error)
+
         log_error(e, 'Connection not closed')
-        nil
       end
       @session = nil
       true
@@ -94,7 +105,7 @@ module SSHake
       @session = nil
     end
 
-    # rubocop:disable Metrics/AbcSize
+    # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
     def execute(commands, options = nil, &block)
       options = create_options(options, block)
       command_to_execute = prepare_commands(commands, options)
@@ -109,11 +120,19 @@ module SSHake
 
       with_log_group(id: @id, host: Text.utf8(@host)) do
         log :info, 'Executing command', command: log_command, timeout: options.timeout
+        command_timeout = Class.new(CommandTimeout)
 
         begin
           channel = nil
+          # Interrupting a command, such as with an error from a callback,
+          # leaves its channel open, and Net::SSH handles any further output
+          # the next time the session is used. That output is ignored, as a
+          # callback's error would then be logged by #disconnect, or raised by
+          # another command, whatever this command's redactions and log_output
+          # options say. Its input is still sent, so that it can finish.
+          waiting = true
 
-          Timeout.timeout(options.timeout) do
+          Timeout.timeout(options.timeout, command_timeout) do
             channel = @session.open_channel do |ch|
               response.start_time = Time.now
 
@@ -128,15 +147,19 @@ module SSHake
                 end
 
                 ch.on_data do |_, data|
+                  next unless waiting
+
                   response.stdout += data
                   options.stdout&.call(data)
                   log_output_chunk(:stdout, data, options)
                 end
 
                 ch.on_extended_data do |_, _, data|
-                  response.stderr += data.delete("\r")
-                  options.stderr&.call(data)
-                  log_output_chunk(:stderr, data, options)
+                  if waiting
+                    response.stderr += data.delete("\r")
+                    options.stderr&.call(data)
+                    log_output_chunk(:stderr, data, options)
+                  end
                   if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
                     log :debug, 'Sending sudo password', length: options.sudo_password.length
                     ch.send_data "#{options.sudo_password}\n"
@@ -175,20 +198,21 @@ module SSHake
             end
             channel.wait
           end
-        rescue Timeout::Error
+        rescue command_timeout, Timeout::Error
           log :debug, 'Command timed out'
           kill!
           response.timeout!
         else
           warn_if_no_exit_status(response)
         ensure
+          waiting = false
           response.finish_time = Time.now
         end
       end
 
       handle_response(response, options)
     end
-    # rubocop:enable Metrics/AbcSize
+    # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
 
     # Write data to a file on the remote host. The data is uploaded to an
     # owner-only (0o600) file in a new directory that only the SSH user can
@@ -247,6 +271,17 @@ module SSHake
 
     private
 
+    # Close the socket of a connection that couldn't be closed cleanly, before
+    # letting go of it, as nothing can close it after that.
+    def shutdown_session
+      @session.shutdown!
+    rescue StandardError
+      # The connection may already be closed or broken
+      nil
+    ensure
+      @session = nil
+    end
+
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without
     # the "SIG" prefix, core dumped flag, error message and language tag. Short
     # or malformed payloads yield nil fields instead of raising.
@@ -276,8 +311,6 @@ module SSHake
           exception_message: error.message,
           backtrace: error.backtrace&.first(4)&.map { |frame| Text.utf8(frame) }&.join("\n"),
           **tags
-    rescue Timeout::Error
-      raise
     rescue StandardError => e
       warn_log_failure(e)
     end
@@ -287,17 +320,14 @@ module SSHake
     # reject, so the message and String tags are logged as UTF-8 copies.
     # Callers redact first, so redaction sees the original bytes. Any other
     # logger error, such as from a formatter, is reported with Kernel.warn, as
-    # Klogger does for its destinations. Timeout::Error is raised, not warned
-    # about: with a Fiber scheduler, timeout 0.6.0 and earlier deliver a
-    # timeout as Timeout::Error wherever the fiber is waiting, such as a log
-    # write. With no logger, nothing is logged.
+    # Klogger does for its destinations. CommandTimeout is not a StandardError,
+    # so command timeouts are not caught here. With no logger, nothing is
+    # logged.
     def log(level, message, **tags)
       return if klogger.nil?
 
       tags = tags.transform_values { |value| value.is_a?(String) ? Text.utf8(value) : value }
       klogger.public_send(level, Text.utf8(message), **tags)
-    rescue Timeout::Error
-      raise
     rescue StandardError => e
       warn_log_failure(e)
     end
@@ -306,7 +336,7 @@ module SSHake
     # group's tags. If the logger fails to open the group, the block runs
     # without it. If the logger fails to close the group, the block's work is
     # kept. Errors from the block itself are raised as usual, even when
-    # closing the group also fails. A timeout is raised, as in #log.
+    # closing the group also fails.
     def with_log_group(**tags)
       return yield if klogger.nil?
 
@@ -322,8 +352,6 @@ module SSHake
             raise
           end
         end
-      rescue Timeout::Error
-        raise
       rescue StandardError => e
         # Only logger errors are handled here; the block's own error is raised.
         raise if e.equal?(block_error)
@@ -335,13 +363,10 @@ module SSHake
       end
     end
 
-    # Best effort: stderr may itself be closed or broken. A timeout is raised,
-    # as in #log.
+    # Best effort: stderr may itself be closed or broken.
     def warn_log_failure(error)
       Kernel.warn "SSHake could not log (#{error.class}): #{Text.utf8(error.message)}"
       nil
-    rescue Timeout::Error
-      raise
     rescue StandardError
       nil
     end
