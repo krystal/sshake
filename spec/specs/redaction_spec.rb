@@ -147,8 +147,13 @@ describe SSHake::Redaction do
     end
 
     it 'replaces every copy of a secret in text with a byte order mark' do
-      value = 'password foo password'.encode(Encoding::UTF_16)
-      expect(described_class.redact(value, %w[password])).to eq '[FILTERED] foo [FILTERED]'
+      { Encoding::UTF_16 => Encoding::UTF_16LE, Encoding::UTF_32 => Encoding::UTF_32BE }.each do |label, encoding|
+        value = "\uFEFFpassword foo password".encode(encoding).force_encoding(label)
+        secret = 'password'.encode(encoding)
+        [secret, secret.b, 'password'].each do |given|
+          expect(described_class.redact(value, [given])).to eq '[FILTERED] foo [FILTERED]'
+        end
+      end
     end
 
     it 'does not leave text that a later conversion would turn into a secret' do

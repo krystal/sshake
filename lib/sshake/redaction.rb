@@ -8,9 +8,12 @@ module SSHake
 
     FILTERED = '[FILTERED]'
 
-    # Encodings whose text starts with a byte order mark, so that part of it
-    # can't be converted by itself
-    BOM_ENCODINGS = [Encoding::UTF_16, Encoding::UTF_32].freeze
+    # Encodings whose text starts with a byte order mark, which gives the
+    # encoding of the rest
+    BOM_ENCODINGS = {
+      Encoding::UTF_16 => [Encoding::UTF_16BE, Encoding::UTF_16LE],
+      Encoding::UTF_32 => [Encoding::UTF_32BE, Encoding::UTF_32LE]
+    }.freeze
     private_constant :BOM_ENCODINGS
 
     class << self
@@ -42,10 +45,11 @@ module SSHake
       def redact(value, secrets)
         return value unless value.is_a?(String)
 
-        secrets = byte_forms(secrets, value.encoding)
+        source = without_bom(value)
+        secrets = byte_forms(secrets, source.encoding)
         return value.dup if secrets.empty?
 
-        text = redact_text(value, secrets) unless [Encoding::BINARY, Encoding::UTF_8].include?(value.encoding)
+        text = redact_text(source, secrets) unless [Encoding::BINARY, Encoding::UTF_8].include?(source.encoding)
         return text if text
 
         encoding = value.encoding == Encoding::BINARY ? Encoding::BINARY : Encoding::UTF_8
@@ -53,6 +57,18 @@ module SSHake
       end
 
       private
+
+      # Part of a value with a byte order mark can't be converted by itself, so
+      # give the text after the mark the encoding that the mark stands for.
+      def without_bom(value)
+        BOM_ENCODINGS.fetch(value.encoding, []).each do |encoding|
+          bom = "\uFEFF".encode(encoding).b
+          next unless value.b.start_with?(bom)
+
+          return value.byteslice(bom.bytesize..-1).force_encoding(encoding)
+        end
+        value
+      end
 
       # Redact text in another encoding and convert it to UTF-8, or return nil if
       # it isn't valid in that encoding with or without the secrets.
@@ -73,7 +89,7 @@ module SSHake
 
         text_pattern = pattern_for(text_forms(secrets, value.encoding))
         whole = converted.zip(matches.map { |match| Text.transcode(match) }).join
-        return text.gsub(text_pattern, FILTERED) if whole == text || (text && BOM_ENCODINGS.include?(value.encoding))
+        return text.gsub(text_pattern, FILTERED) if whole == text
 
         between.map { |part| convert_part(part).gsub(text_pattern, FILTERED) }.join(FILTERED)
       end
