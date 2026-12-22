@@ -126,13 +126,16 @@ module SSHake
       # The text the given bytes can be in a value converted from the given
       # encoding to UTF-8. All of it is valid UTF-8, so it can't match part of
       # a character. Bytes that aren't text in that encoding are left out, as
-      # nothing but U+FFFD would match any other such bytes.
+      # nothing but U+FFFD would match any other such bytes. The value has lost
+      # its byte order mark, so a secret that starts with one is also matched
+      # without it.
       def text_forms(forms, encoding)
-        forms.flat_map do |bytes|
+        texts = forms.flat_map do |bytes|
           utf8 = bytes.dup.force_encoding(Encoding::UTF_8)
           converted = Text.transcode(bytes.dup.force_encoding(encoding))
           [(utf8 if utf8.valid_encoding?), (converted unless converted&.delete("\uFFFD")&.empty?)]
-        end.compact
+        end
+        texts.compact.flat_map { |text| [text, text.delete_prefix("\uFEFF")] }.reject(&:empty?)
       end
 
       def encode(text, encoding)

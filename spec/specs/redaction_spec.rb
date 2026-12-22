@@ -150,9 +150,10 @@ describe SSHake::Redaction do
       { Encoding::UTF_16 => Encoding::UTF_16LE, Encoding::UTF_32 => Encoding::UTF_32BE }.each do |label, encoding|
         value = "\uFEFFpassword foo password".encode(encoding).force_encoding(label)
         secret = 'password'.encode(encoding)
-        [secret, secret.b, 'password'].each do |given|
+        [secret, secret.b, 'password', "\uFEFFpassword".encode(encoding).b].each do |given|
           expect(described_class.redact(value, [given])).to eq '[FILTERED] foo [FILTERED]'
         end
+        expect(described_class.redact(value, ["\uFEFF"])).to eq 'password foo password'
       end
     end
 
