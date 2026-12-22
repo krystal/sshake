@@ -208,6 +208,38 @@ describe SSHake::Redaction do
       end
     end
 
+    # Text in UTF-8 is matched on its bytes, and other text is converted first
+    [Encoding::UTF_8, Encoding::UTF_16LE].each do |encoding|
+      context "when secrets overlap in #{encoding} text" do
+        {
+          'replaces both' => ['a header:password123 b', %w[header:p password123], 'a [FILTERED] b'],
+          'replaces every copy of one that overlaps itself' => ['x ababab y', %w[abab], 'x [FILTERED] y'],
+          'replaces two joined by a third with one [FILTERED]' => ['x abcdefgh y', %w[abc cdef fgh], 'x [FILTERED] y'],
+          'keeps a [FILTERED] each for two that only touch' => ['x abcdef y', %w[abc def], 'x [FILTERED][FILTERED] y']
+        }.each do |name, (text, secrets, expected)|
+          it name do
+            expect(described_class.redact(text.encode(encoding), secrets)).to eq expected
+          end
+        end
+      end
+    end
+
+    it 'replaces overlapping secrets in a value labelled with the wrong encoding' do
+      # The first secret's first byte would join the character before it
+      value = 'あheader:password1 b'.dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, %w[header:p password1])).to eq 'あ[FILTERED] b'
+    end
+
+    # Windows-31J has two forms of Ⅰ, and only its text matches this one. The
+    # bytes of 淫 end inside it, so cutting there would leave Jpassword.
+    { 'valid' => ['', '∴'], 'invalid' => ["\x810".b, "\x810\x81\x88".b] }.each do |name, (prefix, first)|
+      it "does not cut a character that an overlapping secret ends inside, in #{name} text" do
+        value = (prefix + "\x81\x88\xFAJpassword".b).force_encoding(Encoding::Windows_31J)
+        expect(value.valid_encoding?).to be(name == 'valid')
+        expect(described_class.redact(value, [first, '淫', 'Ⅰpassword'])).to eq '[FILTERED]'
+      end
+    end
+
     it 'replaces a secret that starts inside a [FILTERED] already in the value' do
       expect(described_class.redact('note [FILTERED]sample', [']sample'])).to eq 'note [FILTERED[FILTERED]'
     end
