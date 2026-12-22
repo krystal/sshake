@@ -88,6 +88,47 @@ describe SSHake::Redaction do
       expect(described_class.redact(value, %w[tok]).b).to eq "\xE9\x01 [FILTERED]".b
     end
 
+    context 'when converting the value to UTF-8 would change a secret in it' do
+      gbk = Encoding::GBK
+
+      it 'replaces a secret whose first byte would join the character before it' do
+        value = 'curl -u あpassword1'.dup.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[password1])).to eq 'curl -u あ[FILTERED]'
+      end
+
+      it 'replaces a secret whose last byte would join the character after it' do
+        value = 'mysql://user:hunter2あ@host'.dup.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[hunter2あ])).to eq 'mysql://user:[FILTERED]@host'
+      end
+
+      it 'replaces a secret whose last letter would be combined with an accent after it' do
+        value = "echo sample\u0301".dup.force_encoding(Encoding::UTF8_MAC)
+        expect(value.encode(Encoding::UTF_8)).to eq "echo sampl\u00e9"
+        expect(described_class.redact(value, %w[sample])).to eq "echo [FILTERED]\u0301"
+      end
+
+      it 'still replaces a secret that is in the encoding of the value' do
+        value = 'あpassword1 '.b + 'пароль'.encode(gbk).b
+        value.force_encoding(gbk)
+        expect(value).to be_valid_encoding
+        expect(described_class.redact(value, %w[password1 пароль])).to eq 'あ[FILTERED] [FILTERED]'
+      end
+    end
+
+    it 'does not leave text that a later conversion would turn into a secret' do
+      # Not valid EUC-JP until the UTF-8 copy of the secret is replaced
+      value = ('秘密'.encode(Encoding::EUC_JP).b + ' 秘密'.b).force_encoding(Encoding::EUC_JP)
+      expect(value).not_to be_valid_encoding
+      expect(SSHake::Text.utf8(described_class.redact(value, %w[秘密]))).to eq '[FILTERED] [FILTERED]'
+    end
+
+    it 'replaces the UTF-8 bytes of a secret in a value labelled with another encoding' do
+      value = 'a päss'.dup.force_encoding(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, ['päss'.encode(Encoding::ISO_8859_1)])).to eq 'a [FILTERED]'
+    end
+
     it 'gives the same text whichever encoding the secret is in' do
       first = described_class.redact('café päss'.encode(Encoding::ISO_8859_1), ['päss'])
       second = described_class.redact('café other'.encode(Encoding::ISO_8859_1), ['other'])

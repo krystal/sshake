@@ -253,6 +253,14 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.timeout?).to be true
     end
 
+    # Timeout's own exception gets past a logger that rescues Exception
+    it 'leaves the exception class to Timeout without a Fiber scheduler' do
+      allow(Fiber).to receive(:current_scheduler).and_return(nil)
+      allow(Timeout).to receive(:timeout).and_call_original
+      execute_with([fake.exit_status(0)], timeout: 5)
+      expect(Timeout).to have_received(:timeout).with(5, nil)
+    end
+
     it 'reports the command as timed out when it happens while warning' do
       allow(klogger).to receive(:debug).and_call_original
       allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(IOError, 'log closed')
@@ -381,7 +389,7 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
 
     it 'does not log its exit, as the options may have changed since' do
       options = SSHake::ExecutionOptions.from_hash(redact: 's3cr3t', stdout: proc { raise 'stop' })
-      steps = [stdout_step('first'), fake.exit_signal('TERM', error_message: 'late s3cr3t')]
+      steps = [stdout_step('first'), fake.exit_signal('TERM', error_message: 'late s3cr3t'), fake.exit_status(0)]
       expect { execute_with(steps, options) }.to raise_error('stop')
       options.redactions = 'other'
 

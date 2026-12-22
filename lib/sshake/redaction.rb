@@ -28,7 +28,9 @@ module SSHake
       # SSHake converts what it logs and raises to UTF-8, which can turn bytes
       # that match no secret into one, such as when a UTF-8 secret is in an
       # ISO-8859-1 command. Text in another encoding is therefore converted
-      # first, and always returned as UTF-8.
+      # first. If converting it would change a secret in it, the original bytes
+      # are redacted instead. Unless the value is binary, the result is always
+      # labelled UTF-8, so nothing converts it again.
       #
       # @param [Object] value
       # @param [Array<String>] secrets
@@ -39,11 +41,27 @@ module SSHake
         pattern = pattern_for(secrets, value.encoding)
         return value.dup if pattern.nil?
 
-        text = Text.transcode(value) || value
-        text.b.gsub(pattern, FILTERED).force_encoding(text.encoding)
+        text = convert(value, pattern) || value
+        encoding = value.encoding == Encoding::BINARY ? Encoding::BINARY : Encoding::UTF_8
+        text.b.gsub(pattern, FILTERED).force_encoding(encoding)
       end
 
       private
+
+      # The value's text in UTF-8, or nil if its original bytes should be
+      # redacted. Part of a secret can be converted together with the character
+      # next to it, such as when UTF-8 bytes are labelled GBK, and then no
+      # longer matches. Every secret stays whole if converting the matches and
+      # the text between them separately gives the same result.
+      def convert(value, pattern)
+        text = Text.transcode(value)
+        return nil if text.nil?
+
+        bytes = value.b
+        parts = bytes.split(pattern, -1).zip(bytes.scan(pattern)).flatten.compact
+        parts.map! { |part| Text.transcode(part.force_encoding(value.encoding)) }
+        text if parts.all? && parts.join == text
+      end
 
       # A single pattern, longest first, so a replacement is never scanned
       # again within one pass and a secret containing another is replaced
@@ -59,11 +77,20 @@ module SSHake
         Regexp.union(secrets.uniq.sort_by { |s| -s.bytesize })
       end
 
-      # The bytes a secret can have in a value: its own, those of its text in
-      # UTF-8, and those its own bytes are converted to if they are in a value
-      # with the given encoding.
+      # The bytes a secret can have in a value with the given encoding: its
+      # own, those of its text in UTF-8 and in that encoding, and what the first
+      # two become when the value is converted to UTF-8.
       def forms(secret, encoding)
-        [secret, Text.utf8(secret), Text.utf8(secret.dup.force_encoding(encoding))].map(&:b)
+        text = Text.utf8(secret)
+        converted = [secret, text].map { |s| Text.utf8(s.dup.force_encoding(encoding)) }
+        [secret, text, encode(text, encoding), *converted].compact.map(&:b)
+      end
+
+      def encode(text, encoding)
+        text.encode(encoding)
+      rescue EncodingError
+        # The encoding can't represent the text, or has no converter
+        nil
       end
 
     end
