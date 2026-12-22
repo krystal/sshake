@@ -294,19 +294,25 @@ module SSHake
     # Whether a command that has ended may not have had its exec request written
     # to the server. Net::SSH would send it the next time the connection is
     # used, even to close it, so the connection has to be shut down instead. A
-    # channel that is no longer active was refused or closed by the server, so
-    # nothing more is sent on it.
+    # request not queued yet never will be if its channel is no longer active,
+    # such as when the server refused to open it.
     def exec_request_unsent?(channel, exec_request)
       return false if @session.nil? || exec_request == :answered
-      return false if channel && !channel.active?
+      return @session.transport.socket.pending_write? if exec_request == :queued
 
-      exec_request.nil? || @session.transport.socket.pending_write?
+      channel.nil? || channel.active?
     end
 
     # Close the socket of a connection that can't be closed cleanly, before
-    # letting go of it, as nothing can close it after that.
+    # letting go of it, as nothing can close it after that. Nothing still queued
+    # is sent. Closing the transport ends a ProxyCommand's process first, which
+    # shutdown! would wait for, however long the process takes to exit.
     def shutdown_session
-      @session.shutdown!
+      begin
+        @session.transport.close
+      ensure
+        @session.shutdown!
+      end
     rescue StandardError
       # The connection may already be closed or broken
       nil

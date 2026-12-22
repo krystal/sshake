@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'stringio'
+require 'timeout'
 require 'spec_helper'
 require 'sshake/session'
 require 'support/fake_ssh_connection'
@@ -74,6 +75,44 @@ describe SSHake::Session, 'when a command is interrupted' do
       expect(session.execute('second-command').success?).to be true
       expect(connection.sent_commands).to eq ['first-command']
       expect(reconnection.sent_commands).to eq ['second-command']
+    end
+  end
+
+  context 'after the server closes its channel but before its exec request is written' do
+    it 'shuts the connection down' do
+      connection.transport.socket.pending_write = true
+      allow(connection).to receive(:loop) do
+        channel = connection.channels[0]
+        channel.do_open_confirmation(1, 0x200000, 0x8000)
+        channel.remote_closed!
+        channel.close
+        channel.process
+        raise interrupt
+      end
+      expect { session.execute('first-command') }.to raise_error(interrupt)
+
+      expect(connection.sent_commands).to eq ['first-command']
+      expect(connection.channels).to be_empty
+      expect(connection.shut_down?).to be true
+    end
+  end
+
+  # Closing a ProxyCommand's pipe waits for its process, which may not exit by
+  # itself while the server isn't responding
+  context 'on a connection through a ProxyCommand' do
+    let(:proxy) { IO.popen(%w[sleep 60], 'r+').extend(Net::SSH::Transport::PacketStream) }
+
+    after { Process.kill('KILL', proxy.pid) unless proxy.closed? }
+
+    it 'closes the connection without waiting for the process to exit' do
+      connection.transport = Net::SSH::Transport::Session.allocate
+      connection.transport.instance_variable_set(:@socket, proxy)
+      interrupt_wait { true }
+
+      Timeout.timeout(10) do
+        expect { session.execute('first-command') }.to raise_error(interrupt)
+      end
+      expect(proxy.closed?).to be true
     end
   end
 

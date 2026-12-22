@@ -11,13 +11,17 @@ module SSHakeSpecSupport
   # classes and would affect other specs running in the same process.
   class FakeSSHConnection
 
-    Transport = Struct.new(:socket)
+    Transport = Struct.new(:socket) do
+      def close
+      end
+    end
     # Set pending_write for a socket that hasn't written everything sent yet
     Socket = Struct.new(:pending_write) do
       alias_method :pending_write?, :pending_write
     end
 
-    attr_reader :channels, :options, :logger, :sent, :transport
+    attr_reader :channels, :options, :logger, :sent
+    attr_accessor :transport
 
     def initialize(remote_steps)
       @remote_steps = remote_steps
