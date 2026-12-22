@@ -8,6 +8,9 @@ module SSHake
 
     FILTERED = '[FILTERED]'
 
+    BOM = "\uFEFF"
+    private_constant :BOM
+
     # Encodings whose text starts with a byte order mark, which gives the
     # encoding of the rest
     BOM_ENCODINGS = {
@@ -45,12 +48,12 @@ module SSHake
       def redact(value, secrets)
         return value unless value.is_a?(String)
 
-        source = without_bom(value)
+        source = resolve_bom(value)
         secrets = byte_forms(secrets, source.encoding)
         return value.dup if secrets.empty?
 
         text = redact_text(source, secrets) unless [Encoding::BINARY, Encoding::UTF_8].include?(source.encoding)
-        return text if text
+        return source.equal?(value) ? text : text.delete_prefix(BOM) if text
 
         encoding = value.encoding == Encoding::BINARY ? Encoding::BINARY : Encoding::UTF_8
         value.b.gsub(pattern_for(secrets), FILTERED).force_encoding(encoding)
@@ -59,15 +62,11 @@ module SSHake
       private
 
       # Part of a value with a byte order mark can't be converted by itself, so
-      # give the text after the mark the encoding that the mark stands for.
-      def without_bom(value)
-        BOM_ENCODINGS.fetch(value.encoding, []).each do |encoding|
-          bom = "\uFEFF".encode(encoding).b
-          next unless value.b.start_with?(bom)
-
-          return value.byteslice(bom.bytesize..-1).force_encoding(encoding)
-        end
-        value
+      # give the value the encoding that its mark stands for. The mark is kept,
+      # as a secret can include it.
+      def resolve_bom(value)
+        encoding = BOM_ENCODINGS.fetch(value.encoding, []).find { |e| value.b.start_with?(BOM.encode(e).b) }
+        encoding ? value.dup.force_encoding(encoding) : value
       end
 
       # Redact text in another encoding and convert it to UTF-8, or return nil if
@@ -126,16 +125,13 @@ module SSHake
       # The text the given bytes can be in a value converted from the given
       # encoding to UTF-8. All of it is valid UTF-8, so it can't match part of
       # a character. Bytes that aren't text in that encoding are left out, as
-      # nothing but U+FFFD would match any other such bytes. The value has lost
-      # its byte order mark, so a secret that starts with one is also matched
-      # without it.
+      # nothing but U+FFFD would match any other such bytes.
       def text_forms(forms, encoding)
-        texts = forms.flat_map do |bytes|
+        forms.flat_map do |bytes|
           utf8 = bytes.dup.force_encoding(Encoding::UTF_8)
           converted = Text.transcode(bytes.dup.force_encoding(encoding))
           [(utf8 if utf8.valid_encoding?), (converted unless converted&.delete("\uFFFD")&.empty?)]
-        end
-        texts.compact.flat_map { |text| [text, text.delete_prefix("\uFEFF")] }.reject(&:empty?)
+        end.compact
       end
 
       def encode(text, encoding)

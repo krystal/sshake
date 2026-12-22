@@ -150,11 +150,19 @@ describe SSHake::Redaction do
       { Encoding::UTF_16 => Encoding::UTF_16LE, Encoding::UTF_32 => Encoding::UTF_32BE }.each do |label, encoding|
         value = "\uFEFFpassword foo password".encode(encoding).force_encoding(label)
         secret = 'password'.encode(encoding)
-        [secret, secret.b, 'password', "\uFEFFpassword".encode(encoding).b].each do |given|
+        [secret, secret.b, 'password'].each do |given|
           expect(described_class.redact(value, [given])).to eq '[FILTERED] foo [FILTERED]'
         end
-        expect(described_class.redact(value, ["\uFEFF"])).to eq 'password foo password'
+        with_mark = "\uFEFFpassword foo".encode(encoding).b
+        expect(described_class.redact(value, [with_mark])).to eq '[FILTERED] password'
       end
+    end
+
+    it 'does not match a secret that has a byte order mark where the value has none' do
+      # Matching it would leave the end of the other secret
+      value = 'header:password'.encode(Encoding::UTF_16LE)
+      secrets = ["\uFEFFheader:p", 'password'.encode(Encoding::UTF_16LE)]
+      expect(described_class.redact(value, secrets)).to eq 'header:[FILTERED]'
     end
 
     it 'does not leave text that a later conversion would turn into a secret' do
