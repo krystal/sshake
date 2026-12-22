@@ -19,9 +19,9 @@ module SSHake
     }.freeze
     private_constant :BOM_ENCODINGS
 
-    # More bytes than a character has in any encoding, with room for an accent
-    # or escape sequence that is converted with it
-    MAX_CHARACTER_SIZE = 8
+    # More bytes than are converted to one character in any encoding. The most
+    # is nine, for a Korean syllable that UTF8-MAC splits into its letters.
+    MAX_CHARACTER_SIZE = 16
     private_constant :MAX_CHARACTER_SIZE
 
     class << self

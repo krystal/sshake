@@ -265,6 +265,17 @@ describe SSHake::Redaction do
       expect(described_class.redact(value, ["bb\x810".b, "\x810\xBC7".b])).to eq '[FILTERED] one'
     end
 
+    it 'keeps the text after a character made of nine bytes that are converted together' do
+      # The syllable \uac01 is three letters in UTF8-MAC
+      syllable = "\u1100\u1161\u11a8"
+      value = "echo #{syllable} sample\u0301 one".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(value.encode(Encoding::UTF_8)).to eq "echo \uac01 sampl\u00e9 one"
+      expect(described_class.redact(value, %w[sample one])).to eq "echo \uac01 [FILTERED]\u0301 [FILTERED]"
+
+      value = "echo start#{syllable} one".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(described_class.redact(value, %W[start t\u1100])).to eq 'echo [FILTERED] one'
+    end
+
     it 'does not raise for an encoding that has no converter to UTF-8' do
       value = "x \xE9 y".dup.force_encoding(Encoding::Windows_1258)
       expect(described_class.redact(value, ["\xE9".b])).to eq 'x [FILTERED] y'
