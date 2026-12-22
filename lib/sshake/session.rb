@@ -305,10 +305,10 @@ module SSHake
 
     # Close the socket of a connection that can't be closed cleanly, before
     # letting go of it, as nothing can close it after that. Nothing still queued
-    # is sent. Closing the transport ends a ProxyCommand's process first, which
-    # shutdown! would wait for, however long the process takes to exit.
+    # is sent.
     def shutdown_session
       begin
+        terminate_proxy_command(@session.transport.socket)
         @session.transport.close
       ensure
         @session.shutdown!
@@ -318,6 +318,16 @@ module SSHake
       nil
     ensure
       @session = nil
+    end
+
+    # End the process of a ProxyCommand. Closing its pipe waits for it to exit,
+    # which it may not do by itself while the server isn't responding.
+    def terminate_proxy_command(socket)
+      pid = socket.pid if socket.respond_to?(:pid)
+      Process.kill('TERM', pid) if pid
+    rescue IOError, SystemCallError
+      # The pipe is already closed, or the process has already exited
+      nil
     end
 
     # Parse an exit-signal request (RFC 4254 section 6.10): signal name without

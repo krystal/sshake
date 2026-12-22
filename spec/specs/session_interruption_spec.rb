@@ -100,7 +100,13 @@ describe SSHake::Session, 'when a command is interrupted' do
   # Closing a ProxyCommand's pipe waits for its process, which may not exit by
   # itself while the server isn't responding
   context 'on a connection through a ProxyCommand' do
-    let(:proxy) { IO.popen(%w[sleep 60], 'r+').extend(Net::SSH::Transport::PacketStream) }
+    # Ignores the hangup that only some Net::SSH versions send it
+    let(:proxy) { IO.popen(['sh', '-c', 'trap "" HUP; echo ready; exec sleep 60'], 'r+') }
+
+    before do
+      expect(proxy.gets).to eq "ready\n"
+      proxy.extend(Net::SSH::Transport::PacketStream)
+    end
 
     after { Process.kill('KILL', proxy.pid) unless proxy.closed? }
 
@@ -109,7 +115,7 @@ describe SSHake::Session, 'when a command is interrupted' do
       connection.transport.instance_variable_set(:@socket, proxy)
       interrupt_wait { true }
 
-      Timeout.timeout(10) do
+      Timeout.timeout(5) do
         expect { session.execute('first-command') }.to raise_error(interrupt)
       end
       expect(proxy.closed?).to be true

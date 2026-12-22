@@ -14,6 +14,9 @@ module SSHakeSpecSupport
     Transport = Struct.new(:socket) do
       def close
       end
+
+      def shutdown!
+      end
     end
     # Set pending_write for a socket that hasn't written everything sent yet
     Socket = Struct.new(:pending_write) do
@@ -68,6 +71,7 @@ module SSHakeSpecSupport
 
     def shutdown!
       @shut_down = true
+      @transport.shutdown!
     end
 
     def shut_down?
