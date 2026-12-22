@@ -9,7 +9,7 @@ require 'sshake/base_session'
 require 'sshake/text'
 
 module SSHake
-  class Session < BaseSession
+  class Session < BaseSession # rubocop:disable Metrics/ClassLength
 
     # Only create a new file, never write to an existing one
     TEMPORARY_FILE_FLAGS = File::WRONLY | File::CREAT | File::EXCL
@@ -98,8 +98,10 @@ module SSHake
       true
     end
 
-    # Kill the underlying connection
+    # Kill the underlying connection, if there is one
     def kill!
+      return if @session.nil?
+
       log :debug, 'Attemping to shutdown', id: @id, host: @host
       @session.shutdown!
       log :debug, 'Shutdown success', id: @id, host: @host
@@ -125,14 +127,17 @@ module SSHake
 
         begin
           channel = nil
-          # Interrupting a command, such as with an error from a callback,
-          # leaves its channel open, and Net::SSH handles any further output
-          # the next time the session is used. That output is ignored, as a
-          # callback's error would then be logged by #disconnect, or raised by
-          # another command, whatever this command's redactions and log_output
-          # options say. Its input is ended rather than supplied, as the caller
-          # may have closed its file, and a sudo password would start a command
-          # the caller was told had failed.
+          # :queued once Net::SSH has the exec request, :answered once the
+          # server has replied to it
+          exec_request = nil
+          # Interrupting a command after its exec request was sent, such as with
+          # an error from a callback, leaves its channel open, and Net::SSH
+          # handles any further output the next time the session is used. That
+          # output is ignored, as a callback's error would then be logged by
+          # #disconnect, or raised by another command, whatever this command's
+          # redactions and log_output options say. Its input is ended rather
+          # than supplied, as the caller may have closed its file, and a sudo
+          # password would start a command the caller was told had failed.
           waiting = true
 
           Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
@@ -140,6 +145,7 @@ module SSHake
               response.start_time = Time.now
 
               channel.exec(command_to_execute) do |_, success|
+                exec_request = :answered
                 raise "Command \"#{log_command}\" was unable to execute" unless success
 
                 ch.send_data(options.stdin) if options.stdin
@@ -203,6 +209,7 @@ module SSHake
                   end
                 end
               end
+              exec_request = :queued
             end
             channel.wait
           end
@@ -214,6 +221,7 @@ module SSHake
           warn_if_no_exit_status(response)
         ensure
           waiting = false
+          shutdown_session if exec_request_unsent?(channel, exec_request)
           response.finish_time = Time.now
         end
       end
@@ -283,7 +291,19 @@ module SSHake
       Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
     end
 
-    # Close the socket of a connection that couldn't be closed cleanly, before
+    # Whether a command that has ended may not have had its exec request written
+    # to the server. Net::SSH would send it the next time the connection is
+    # used, even to close it, so the connection has to be shut down instead. A
+    # channel that is no longer active was refused or closed by the server, so
+    # nothing more is sent on it.
+    def exec_request_unsent?(channel, exec_request)
+      return false if @session.nil? || exec_request == :answered
+      return false if channel && !channel.active?
+
+      exec_request.nil? || @session.transport.socket.pending_write?
+    end
+
+    # Close the socket of a connection that can't be closed cleanly, before
     # letting go of it, as nothing can close it after that.
     def shutdown_session
       @session.shutdown!
