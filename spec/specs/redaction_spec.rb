@@ -73,6 +73,21 @@ describe SSHake::Redaction do
       expect(described_class.redact(value, [secret.encode(Encoding::GB18030)])).to eq 'a [FILTERED]'
     end
 
+    it 'replaces overlapping secrets whole in another encoding' do
+      value = 'a pässword'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, %w[word pässword])).to eq 'a [FILTERED]'
+    end
+
+    it 'does not replace inside a replacement in another encoding' do
+      value = 'é FILTER'.encode(Encoding::ISO_8859_1)
+      expect(described_class.redact(value, %w[FILTER])).to eq 'é [FILTERED]'
+    end
+
+    it 'keeps the bytes of a value that is not valid in its encoding' do
+      value = "\xE9\x01 tok".dup.force_encoding(Encoding::US_ASCII)
+      expect(described_class.redact(value, %w[tok]).b).to eq "\xE9\x01 [FILTERED]".b
+    end
+
     it 'gives the same text whichever encoding the secret is in' do
       first = described_class.redact('café päss'.encode(Encoding::ISO_8859_1), ['päss'])
       second = described_class.redact('café other'.encode(Encoding::ISO_8859_1), ['other'])

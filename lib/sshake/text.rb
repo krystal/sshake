@@ -26,8 +26,11 @@ module SSHake
         string.dup.force_encoding(Encoding::UTF_8).scrub
       end
 
-      private
-
+      # Return a UTF-8 copy of a string that is text in another encoding, or
+      # nil if its bytes are read as UTF-8 as they are.
+      #
+      # @param [String] string
+      # @return [String, nil]
       def transcode(string)
         return nil if [Encoding::BINARY, Encoding::UTF_8].include?(string.encoding)
         return nil unless string.valid_encoding?
