@@ -240,6 +240,36 @@ describe SSHake::Redaction do
       end
     end
 
+    it 'replaces all of a secret when a shorter one is one byte of a character in it' do
+      # The second byte of this form of Ⅰ is J
+      value = "x \xFAJpassword y".dup.force_encoding(Encoding::Windows_31J)
+      expect(described_class.redact(value, %w[Ⅰpassword J])).to eq 'x [FILTERED] y'
+    end
+
+    it 'replaces all of a secret when a shorter one is a character without its last accent' do
+      value = "x \u00ea\u0301password y".dup.force_encoding(Encoding::UTF8_MAC)
+      expect(value.encode(Encoding::UTF_8)).to eq "x \u1ebfpassword y"
+      expect(described_class.redact(value, %W[\u1ebfpassword \u00ea])).to eq 'x [FILTERED] y'
+    end
+
+    it 'keeps the text after overlapping secrets in a value labelled with the wrong encoding' do
+      # The first é is also valid GBK, but the text it is in is read as UTF-8
+      value = "echo startあ#{'é' * 6}あ one".dup.force_encoding(Encoding::GBK)
+      expect(described_class.redact(value, %w[startあ あé])).to eq 'echo [FILTERED]éééééあ one'
+    end
+
+    it 'keeps the text after overlapping secrets that split a character' do
+      # One secret ends halfway through the four bytes of the other, and the
+      # last two are converted to a single U+FFFD
+      value = "bb\x810\xBC7 one".dup.force_encoding(Encoding::GB18030)
+      expect(described_class.redact(value, ["bb\x810".b, "\x810\xBC7".b])).to eq '[FILTERED] one'
+    end
+
+    it 'does not raise for an encoding that has no converter to UTF-8' do
+      value = "x \xE9 y".dup.force_encoding(Encoding::Windows_1258)
+      expect(described_class.redact(value, ["\xE9".b])).to eq 'x [FILTERED] y'
+    end
+
     it 'replaces a secret that starts inside a [FILTERED] already in the value' do
       expect(described_class.redact('note [FILTERED]sample', [']sample'])).to eq 'note [FILTERED[FILTERED]'
     end

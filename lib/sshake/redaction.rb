@@ -84,61 +84,96 @@ module SSHake
       # matches. The matches and the text between them are therefore converted
       # separately, which gives the same text when every secret stays whole.
       #
-      # A secret that overlaps a match starts inside it, as the pattern would
-      # have matched one that starts before it, so it can only add the start of
-      # the text after the match to what is hidden. Splitting the value there
-      # instead could cut a character that is part of another secret.
+      # A match can also cut a character of another secret, which is then only
+      # in the value converted whole. Such a secret, and one that overlaps a
+      # match, is hidden by finding where its bytes are in the converted parts.
+      # Splitting the value there instead could cut yet another character.
       def redact_text(value, secrets)
         bytes = value.b
         pattern = pattern_for(secrets)
         between = bytes.split(pattern, -1).each { |part| part.force_encoding(value.encoding) }
         matches = bytes.scan(pattern).each { |match| match.force_encoding(value.encoding) }
-        return nil unless Text.transcode(value) || between.all? { |part| Text.transcode(part) }
+        whole = Text.transcode(value)
+        return nil unless whole || between.all? { |part| Text.transcode(part) }
 
-        # Splitting an empty value gives no parts
-        before = between.shift.to_s
-        position = before.bytesize
-        text = convert_part(before).b
-        source_spans = spans(bytes, secrets)
-        hidden = []
-        span_end = 0
-        matches.zip(between) do |match, after|
-          if position >= span_end
-            span_end = source_spans.shift.last
-            hidden << [text.bytesize, nil]
-          end
-          text << convert_part(match).b
-          position += match.bytesize
-          converted = convert_part(after)
-          covered = (span_end - position).clamp(0, after.bytesize)
-          hidden.last[1] = text.bytesize + converted_size(after, converted, covered)
-          text << converted.b
-          position += after.bytesize
+        parts = between.zip(matches).flatten.compact.map { |part| read_part(part) }
+        text = parts.map(&:last).join
+        forms = text_forms(secrets, value.encoding)
+        hidden = spans(bytes, secrets)
+        if whole && whole != text
+          hidden = merge(hidden + map_spans(spans(whole.b, forms), [[value, whole]], to_source: true))
         end
 
-        filter(text, merge(hidden + spans(text, text_forms(secrets, value.encoding)))).force_encoding(Encoding::UTF_8)
+        text = text.b
+        filter(text, merge(map_spans(hidden, parts) + spans(text, forms))).force_encoding(Encoding::UTF_8)
       end
 
-      # The size in the converted text of the first bytes of a part. Those bytes
-      # can end inside a character, so take a few more, up to where converting
-      # the part in two gives the same text, or else all of it.
-      def converted_size(part, converted, size)
-        return 0 if size.zero?
+      # A part of a value, labelled with the encoding it is read in, and its
+      # text in UTF-8. A part that isn't valid in its encoding by itself is
+      # UTF-8 with the wrong label, or has lost part of a character to a match.
+      def read_part(part)
+        text = Text.transcode(part)
+        return [part, text] if text
 
-        size.upto([size + MAX_CHARACTER_SIZE, part.bytesize].min) do |split|
-          start = convert_part(part.byteslice(0, split))
-          rest = convert_part(part.byteslice(split, part.bytesize))
-          return start.bytesize if start + rest == converted
-        end
-        converted.bytesize
-      end
-
-      # Text next to a secret that isn't valid in its encoding by itself is
-      # UTF-8 with the wrong label, or has lost part of a character to the match.
-      def convert_part(part)
         utf8 = part.dup.force_encoding(Encoding::UTF_8)
-        Text.transcode(part) || (utf8 if utf8.valid_encoding?) ||
-          part.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+        return [utf8, utf8] if utf8.valid_encoding?
+
+        [part, convert(part)]
+      rescue EncodingError
+        # The encoding has no converter
+        [utf8, utf8.scrub]
+      end
+
+      def convert(string)
+        string.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+      end
+
+      # Where spans of the source of some parts are in their text, or the reverse
+      # with to_source. The parts are pairs as read_part gives them, and count as
+      # joined, so a span can cover several. Spans are in order, don't overlap,
+      # and are widened to whole characters.
+      def map_spans(spans, parts, to_source: false)
+        from, to = to_source ? [1, 0] : [0, 1]
+        edges = spans.flatten
+        mapped = []
+        offsets = [0, 0]
+        parts.each do |part|
+          sizes = part.map(&:bytesize)
+          first = last = [0, 0]
+          while (edge = edges[mapped.size]) && edge < offsets[from] + sizes[from]
+            position = edge - offsets[from]
+            while last[from] < position
+              first = last
+              last = character_end(*part, *last)
+            end
+            # Every other edge is the start of a span
+            start_inside = mapped.size.even? && position < last[from]
+            mapped << (offsets[to] + (start_inside ? first : last)[to])
+          end
+          offsets = [offsets[0] + sizes[0], offsets[1] + sizes[1]]
+        end
+        mapped << offsets[to] while mapped.size < edges.size
+        mapped.each_slice(2).to_a
+      end
+
+      # Where the character at the given positions of a part's source and text
+      # ends in each. Characters that are only converted together, such as a
+      # letter and its accent, count as one, and so does the rest of the part if
+      # no few bytes of the source give the text there.
+      def character_end(source, text, source_position, text_position)
+        following = source.byteslice(source_position, MAX_CHARACTER_SIZE)
+        size = 0
+        following.each_char do |char|
+          size += char.bytesize
+          converted = convert(following.byteslice(0, size))
+          next if converted.empty? || text.byteslice(text_position, converted.bytesize) != converted
+          # Bytes that aren't valid can be replaced together with those after them
+          next unless char.valid_encoding? ||
+                      converted + convert(following.byteslice(size, MAX_CHARACTER_SIZE)) == convert(following)
+
+          return [source_position + size, text_position + converted.bytesize]
+        end
+        [source.bytesize, text.bytesize]
       end
 
       # A single pattern, longest first, so a secret containing another is
