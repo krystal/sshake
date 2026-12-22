@@ -237,6 +237,22 @@ describe SSHake::Session, 'when a command is interrupted' do
   end
 end
 
+describe SSHake::Session, 'when a command given input completes with writes still pending' do
+  it 'keeps the connection' do
+    fake = SSHakeSpecSupport::FakeSSHConnection
+    connection = fake.new([fake.exit_status(0)])
+    connection.transport.socket.pending_write = true
+    allow(Net::SSH).to receive(:start).and_return(connection)
+    klogger = Klogger.new(:ssh, destination: StringIO.new)
+    session = described_class.new('host.example.com', 'user', klogger: klogger)
+
+    expect(session.execute('first-command', stdin: 'script').success?).to be true
+    expect(connection.sent_input).to eq 'script'
+    expect(connection.shut_down?).to be false
+    expect(session.session).to be connection
+  end
+end
+
 describe SSHake::Session, '#kill!' do
   it 'does nothing when there is no connection' do
     session = described_class.new('host.example.com', 'user')
