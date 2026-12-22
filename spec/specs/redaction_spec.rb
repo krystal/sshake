@@ -49,6 +49,37 @@ describe SSHake::Redaction do
       expect(result.encoding).to eq Encoding::UTF_8
     end
 
+    it 'replaces a secret given in a different encoding from the value' do
+      latin1 = Encoding::ISO_8859_1
+      expect(described_class.redact('a päss'.encode(latin1), ['päss'])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss'.encode(latin1), ['päss'.b])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss', ['päss'.encode(latin1)])).to eq 'a [FILTERED]'
+      expect(described_class.redact('a päss'.b, ['päss'.encode(latin1)])).to eq 'a [FILTERED]'
+      us_ascii = 'päss'.dup.force_encoding(Encoding::US_ASCII)
+      expect(described_class.redact('a päss'.encode(latin1), [us_ascii])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces a secret that only appears once the value is converted to UTF-8' do
+      # Windows-31J has two forms of this character, and encoding gives the other
+      value = "a k\xFA\x4Ay".dup.force_encoding(Encoding::Windows_31J)
+      secret = "k\u2160y"
+      expect(value.encode(Encoding::UTF_8)).to eq "a #{secret}"
+      expect(described_class.redact(value, [secret])).to eq 'a [FILTERED]'
+    end
+
+    it 'replaces a secret that holds a replacement character of its own' do
+      secret = "p\u00e4\uFFFDss"
+      value = "a #{secret}".encode(Encoding::UTF8_MAC)
+      expect(described_class.redact(value, [secret.encode(Encoding::GB18030)])).to eq 'a [FILTERED]'
+    end
+
+    it 'gives the same text whichever encoding the secret is in' do
+      first = described_class.redact('café päss'.encode(Encoding::ISO_8859_1), ['päss'])
+      second = described_class.redact('café other'.encode(Encoding::ISO_8859_1), ['other'])
+      expect(first).to eq 'café [FILTERED]'
+      expect(second).to eq first
+    end
+
     it 'returns a new String without changing the given one' do
       value = +'a s3cr3t'
       expect(described_class.redact(value, ['s3cr3t'])).not_to equal value

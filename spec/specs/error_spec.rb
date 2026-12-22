@@ -34,4 +34,10 @@ describe SSHake::ExecutionError do
     error = described_class.new(response, redactions: ["k\xFFey".b])
     expect(error.message).to include "(stderr: bad key [FILTERED]\n)"
   end
+
+  it 'redacts a UTF-8 secret in a command that is in another encoding' do
+    response.command = 'deploy --token pässwörd'.encode(Encoding::ISO_8859_1)
+    error = described_class.new(response, redactions: ['pässwörd'])
+    expect(error.message).to include 'deploy --token [FILTERED] '
+  end
 end

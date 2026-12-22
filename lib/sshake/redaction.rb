@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'sshake/text'
+
 module SSHake
   # Replaces secret values in strings that sshake logs, raises or records.
   module Redaction
@@ -23,6 +25,12 @@ module SSHake
       # on bytes and FILTERED is ASCII, so values should use an
       # ASCII-compatible encoding.
       #
+      # SSHake converts what it logs and raises to UTF-8, which can turn bytes
+      # that match no secret into one, such as when a UTF-8 secret is in an
+      # ISO-8859-1 command. Text in another encoding is therefore converted
+      # and checked again. It is always returned as UTF-8, so that a recording
+      # is found whatever the secret was.
+      #
       # @param [Object] value
       # @param [Array<String>] secrets
       # @return [Object]
@@ -32,21 +40,30 @@ module SSHake
         pattern = pattern_for(secrets)
         return value.dup if pattern.nil?
 
-        # Match on bytes so no value or secret, whatever its encoding or
-        # however invalid, can raise.
-        value.b.gsub(pattern, FILTERED).force_encoding(value.encoding)
+        redacted = replace(value, pattern)
+        # Converting these to UTF-8 keeps the bytes of any valid text
+        return redacted if [Encoding::BINARY, Encoding::UTF_8].include?(value.encoding)
+
+        replace(Text.utf8(redacted), pattern)
       end
 
       private
+
+      # Match on bytes so no value or secret, whatever its encoding or however
+      # invalid, can raise.
+      def replace(value, pattern)
+        value.b.gsub(pattern, FILTERED).force_encoding(value.encoding)
+      end
 
       # A single pattern, longest first, so a replacement is never scanned
       # again within one pass and a secret containing another is replaced
       # whole. Redacting an already redacted value again can only replace
       # more, so it never reveals a secret. Each secret's "\r"-stripped form
-      # is included as sshake strips "\r" from stderr. Secrets are made binary
-      # first so that no String operation depends on their encoding.
+      # is included as sshake strips "\r" from stderr, and so is its text in
+      # UTF-8. Secrets are made binary first so that no String operation
+      # depends on their encoding.
       def pattern_for(secrets)
-        secrets = normalize(secrets).map(&:b)
+        secrets = normalize(secrets).flat_map { |s| [s.b, Text.utf8(s).b] }
         secrets = (secrets + secrets.map { |s| s.delete("\r") }).reject(&:empty?)
         return nil if secrets.empty?
 
