@@ -122,6 +122,17 @@ module SSHakeSpecSupport
       end
     end
 
+    # The input sent to the server for its commands
+    def sent_input
+      @sent.map do |message|
+        buffer = Net::SSH::Buffer.new(message.to_s)
+        next unless buffer.read_byte == Net::SSH::Connection::Constants::CHANNEL_DATA
+
+        buffer.read_long
+        buffer.read_string
+      end.join
+    end
+
     class << self
 
       def exit_status(code)

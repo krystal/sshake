@@ -51,6 +51,11 @@ module SessionRedactionSpec
       @eof
     end
 
+    # Each command's channel is closed by the time it ends
+    def active?
+      false
+    end
+
     def on_data(&block)
       @on_data = block
     end

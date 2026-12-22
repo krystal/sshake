@@ -9,7 +9,8 @@ require 'support/fake_ssh_connection'
 describe SSHake::Session, 'when a command is interrupted' do
   let(:fake) { SSHakeSpecSupport::FakeSSHConnection }
   let(:interrupt) { Class.new(Exception) } # rubocop:disable Lint/InheritException
-  let(:klogger) { Klogger.new(:ssh, destination: StringIO.new) }
+  let(:log) { StringIO.new }
+  let(:klogger) { Klogger.new(:ssh, destination: log) }
   let(:session) { described_class.new('host.example.com', 'user', klogger: klogger) }
   let(:connection) { fake.new([fake.exit_status(0)]) }
   let(:reconnection) { fake.new([fake.exit_status(0)]) }
@@ -34,6 +35,10 @@ describe SSHake::Session, 'when a command is interrupted' do
   def expect_connection_kept
     expect(connection.shut_down?).to be false
     expect(session.session).to be connection
+  end
+
+  def sent_eof?
+    connection.sent_message_types.any? { |type, _| type == Net::SSH::Connection::Constants::CHANNEL_EOF }
   end
 
   context 'before the server confirms its channel' do
@@ -138,6 +143,74 @@ describe SSHake::Session, 'when a command is interrupted' do
       expect { session.execute('first-command') }.to raise_error(interrupt)
 
       expect_connection_kept
+    end
+
+    # Without a prompt for the sudo password, such as when sudo doesn't need it
+    {
+      'stdin' => { stdin: 'script' },
+      'a sudo password' => { sudo: { password: 'hunter2' } },
+      'a file' => { file_to_stream: StringIO.new('script') }
+    }.each do |name, options|
+      it "ends its input without sending #{name} the next time the session is used" do
+        interrupt_wait { connection.sent_commands.any? }
+        expect { session.execute('first-command', options) }.to raise_error(interrupt)
+        connection.finish_channels
+
+        expect(connection.sent_input).to eq ''
+        expect(sent_eof?).to be true
+        expect(options[:file_to_stream]&.pos.to_i).to eq 0
+      end
+    end
+
+    it 'disconnects cleanly without sending stdin' do
+      interrupt_wait { connection.sent_commands.any? }
+      expect { session.execute('first-command', stdin: 'script') }.to raise_error(interrupt)
+      session.disconnect
+
+      expect(log.string).to include 'Connection closed'
+      expect(log.string).not_to include 'Connection not closed'
+      expect(connection.sent_input).to eq ''
+      expect(sent_eof?).to be true
+    end
+  end
+
+  context 'by a callback, with only part of its stdin sent' do
+    let(:window) { 0x200000 }
+    let(:connection) do
+      fake.new([-> (ch) { ch.do_data('output') }, -> (ch) { ch.do_window_adjust(window) }, fake.exit_status(0)])
+    end
+
+    it 'ends its input without sending the rest' do
+      options = { stdin: 'x' * (window + 1), stdout: proc { raise interrupt } }
+      expect { session.execute('first-command', options) }.to raise_error(interrupt)
+      expect_connection_kept
+      connection.finish_channels
+
+      expect(connection.sent_input.bytesize).to eq window
+      expect(sent_eof?).to be true
+    end
+  end
+
+  # Net::SSH would write the input the next time the connection is used
+  context 'by a callback, with its input still pending' do
+    let(:connection) do
+      fake.new([-> (ch) { ch.do_extended_data(1, '[sshake-sudo-password]: ') }, -> (ch) { ch.do_data('output') }])
+    end
+
+    {
+      'stdin' => { stdin: 'script' },
+      'a sudo password' => { sudo: { password: 'hunter2' } },
+      'a file' => { file_to_stream: StringIO.new('script') }
+    }.each do |name, options|
+      it "shuts the connection down when its input is #{name}" do
+        connection.transport.socket.pending_write = true
+        expect { session.execute('first-command', options.merge(stdout: proc { raise interrupt })) }
+          .to raise_error(interrupt)
+
+        expect(connection.sent_input).not_to eq ''
+        expect(connection.shut_down?).to be true
+        expect(session.connected?).to be false
+      end
     end
   end
 

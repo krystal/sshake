@@ -130,14 +130,16 @@ module SSHake
           # :queued once Net::SSH has the exec request, :answered once the
           # server has replied to it
           exec_request = nil
+          # Whether Net::SSH has been given any of the command's input
+          input_given = false
           # Interrupting a command after its exec request was sent, such as with
           # an error from a callback, leaves its channel open, and Net::SSH
-          # handles any further output the next time the session is used. That
-          # output is ignored, as a callback's error would then be logged by
-          # #disconnect, or raised by another command, whatever this command's
-          # redactions and log_output options say. Its input is ended rather
-          # than supplied, as the caller may have closed its file, and a sudo
-          # password would start a command the caller was told had failed.
+          # handles the server's reply and any further output the next time the
+          # session is used. That output is ignored, as a callback's error would
+          # then be logged by #disconnect, or raised by another command, whatever
+          # this command's redactions and log_output options say. No more input
+          # is supplied either, as it could make a command the caller was told
+          # had failed do its work, and #end_input has already ended it.
           waiting = true
 
           Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
@@ -147,8 +149,12 @@ module SSHake
               channel.exec(command_to_execute) do |_, success|
                 exec_request = :answered
                 raise "Command \"#{log_command}\" was unable to execute" unless success
+                next unless waiting
 
-                ch.send_data(options.stdin) if options.stdin
+                if options.stdin
+                  input_given = true
+                  ch.send_data(options.stdin)
+                end
 
                 if options.file_to_stream.nil? && options.sudo_password.nil?
                   log :debug, 'Sending EOF to channel'
@@ -164,15 +170,14 @@ module SSHake
                 end
 
                 ch.on_extended_data do |_, _, data|
-                  if waiting
-                    response.stderr += data.delete("\r")
-                    options.stderr&.call(data)
-                    log_output_chunk(:stderr, data, options)
-                  end
-                  if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
-                    next ch.eof! unless waiting
+                  next unless waiting
 
+                  response.stderr += data.delete("\r")
+                  options.stderr&.call(data)
+                  log_output_chunk(:stderr, data, options)
+                  if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
                     log :debug, 'Sending sudo password', length: options.sudo_password.length
+                    input_given = true
                     ch.send_data "#{options.sudo_password}\n"
 
                     if options.file_to_stream.nil?
@@ -195,11 +200,11 @@ module SSHake
 
                 if options.file_to_stream
                   ch.on_process do |_, data|
-                    next if ch.eof?
-                    next ch.eof! unless waiting
+                    next if ch.eof? || !waiting
 
                     if ch.output.length < 128 * 1024
                       if data = options.file_to_stream.read(1024 * 1024)
+                        input_given = true
                         ch.send_data(data)
                         response.bytes_streamed += data.bytesize
                       else
@@ -221,7 +226,8 @@ module SSHake
           warn_if_no_exit_status(response)
         ensure
           waiting = false
-          shutdown_session if exec_request_unsent?(channel, exec_request)
+          end_input(channel)
+          shutdown_session if unsent?(channel, exec_request, input_given)
           response.finish_time = Time.now
         end
       end
@@ -291,16 +297,31 @@ module SSHake
       Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
     end
 
-    # Whether a command that has ended may not have had its exec request written
-    # to the server. Net::SSH would send it the next time the connection is
-    # used, even to close it, so the connection has to be shut down instead. A
-    # request not queued yet never will be if its channel is no longer active,
-    # such as when the server refused to open it.
-    def exec_request_unsent?(channel, exec_request)
-      return false if @session.nil? || exec_request == :answered
-      return @session.transport.socket.pending_write? if exec_request == :queued
+    # End the input of a command that ended with its channel still open, and
+    # discard what Net::SSH hasn't sent of it, which it would otherwise send the
+    # next time the session is used. The remote command gets the end of its input
+    # then, so it doesn't wait forever for more.
+    def end_input(channel)
+      return unless channel&.active?
 
-      channel.nil? || channel.active?
+      channel.output.clear!
+      channel.eof!
+    end
+
+    # Whether a command that has ended may not have had its exec request, or the
+    # input it was given, written to the server. Net::SSH would send it the next
+    # time the connection is used, even to close it, so the connection has to be
+    # shut down instead. A request not queued yet never will be if its channel is
+    # no longer active, such as when the server refused to open it. Input can't
+    # do anything once the channel is no longer active.
+    def unsent?(channel, exec_request, input_given)
+      return false if @session.nil?
+
+      case exec_request
+      when :queued then @session.transport.socket.pending_write?
+      when :answered then input_given && channel.active? && @session.transport.socket.pending_write?
+      else channel.nil? || channel.active?
+      end
     end
 
     # Close the socket of a connection that can't be closed cleanly, before
