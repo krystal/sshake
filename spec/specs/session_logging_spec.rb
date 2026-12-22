@@ -241,6 +241,18 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(log_messages).to include 'Command timed out'
     end
 
+    it 'reports the command as timed out without a Fiber scheduler' do
+      allow(Fiber).to receive(:current_scheduler).and_return(nil)
+      allow(klogger).to receive(:debug).and_call_original
+      # Blocks until Timeout's own thread interrupts it, which only time does
+      allow(klogger).to receive(:debug).with(start_with('[stdout]')) { sleep }
+
+      response = nil
+      expect { response = execute_with([stdout_step('ok'), fake.exit_status(0)], timeout: 0.05) }
+        .not_to output.to_stderr
+      expect(response.timeout?).to be true
+    end
+
     it 'reports the command as timed out when it happens while warning' do
       allow(klogger).to receive(:debug).and_call_original
       allow(klogger).to receive(:debug).with(start_with('[stdout]')).and_raise(IOError, 'log closed')
@@ -327,34 +339,55 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect { session.execute('some-command', stdout: chunks.method(:<<)) }.to raise_error(interrupt)
 
       expect(sent_eof?).to be false
-      session.disconnect
+      @connection.finish_channels
       expect(sent_eof?).to be true
       expect(chunks).to be_empty
       expect(log.string).not_to include('late')
     end
 
-    it 'still answers a sudo password prompt, so the command can finish' do
-      steps = [stdout_step('first'), stderr_step('[sshake-sudo-password]: '), fake.exit_status(0)]
+    # sudo has not started its command yet, and the caller was told it failed
+    it 'ends the input at a sudo password prompt instead of sending the password' do
+      steps = [stdout_step('first'), stderr_step('[sshake-sudo-password]: '), fake.exit_status(1)]
+      options = { sudo: { user: 'root', password: 'hunter2' }, stdout: proc { raise 'stop' } }
+      expect { execute_with(steps, options) }.to raise_error('stop')
+
+      expect(sent_eof?).to be false
+      @connection.finish_channels
+      expect(sent_eof?).to be true
+      expect(@connection.sent.join).not_to include('hunter2')
+    end
+
+    it 'disconnects without an error when a sudo password prompt is outstanding' do
+      steps = [stdout_step('first'), stderr_step('[sshake-sudo-password]: '), fake.exit_status(1)]
       options = { sudo: { user: 'root', password: 'hunter2' }, stdout: proc { raise 'stop' } }
       expect { execute_with(steps, options) }.to raise_error('stop')
 
       session.disconnect
-      expect(@connection.sent.map(&:to_s)).to include(end_with("hunter2\n"))
-      expect(sent_eof?).to be true
+      expect(log_messages).to include 'Connection closed'
     end
 
-    it 'still sends the rest of a file being streamed, so the command can finish' do
+    # The caller may have closed the file, or be sending it again
+    it 'ends the input of a file being streamed without reading more of it' do
       # More than the 1 MB sent before the output that interrupts the command
       file = StringIO.new('x' * ((1024 * 1024) + 1))
       expect { execute_with([stdout_step('first'), *late_steps], file_to_stream: file, stdout: proc { raise 'stop' }) }
         .to raise_error('stop')
+      file.close
 
-      expect(file).not_to be_eof
       expect(sent_eof?).to be false
-      session.disconnect
-      expect(file).to be_eof
+      @connection.finish_channels
       expect(sent_eof?).to be true
+    end
+
+    it 'does not log its exit, as the options may have changed since' do
+      options = SSHake::ExecutionOptions.from_hash(redact: 's3cr3t', stdout: proc { raise 'stop' })
+      steps = [stdout_step('first'), fake.exit_signal('TERM', error_message: 'late s3cr3t')]
+      expect { execute_with(steps, options) }.to raise_error('stop')
+      options.redactions = 'other'
+
+      @connection.finish_channels
       expect(log.string).not_to include('late')
+      expect(log_messages).not_to include 'Exited'
     end
   end
 

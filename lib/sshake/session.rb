@@ -17,11 +17,12 @@ module SSHake
     # The mode of the private directory #write_data stages its file in
     STAGING_DIRECTORY_MODE = 0o700
 
-    # Interrupts a command that runs past its timeout. It isn't a
-    # StandardError, so code that handles its own errors while a command runs,
-    # such as logging or a callback, can't take it for one of them. Each
-    # command uses a subclass of its own, so that a command run by another
-    # command's callback can't take the other's timeout for its own.
+    # Interrupts a command that runs past its timeout under a Fiber scheduler.
+    # Timeout.timeout's default there can be Timeout::Error, a StandardError,
+    # which code that handles its own errors while a command runs, such as
+    # logging or a callback, would take for one of them. Each command uses a
+    # subclass of its own, so that a command run by another command's callback
+    # can't take the other's timeout for its own.
     class CommandTimeout < Exception # rubocop:disable Lint/InheritException
     end
     private_constant :CommandTimeout
@@ -129,10 +130,12 @@ module SSHake
           # the next time the session is used. That output is ignored, as a
           # callback's error would then be logged by #disconnect, or raised by
           # another command, whatever this command's redactions and log_output
-          # options say. Its input is still sent, so that it can finish.
+          # options say. Its input is ended rather than supplied, as the caller
+          # may have closed its file, and a sudo password would start a command
+          # the caller was told had failed.
           waiting = true
 
-          Timeout.timeout(options.timeout, command_timeout) do
+          Timeout.timeout(options.timeout, (command_timeout if fiber_scheduler?)) do
             channel = @session.open_channel do |ch|
               response.start_time = Time.now
 
@@ -161,6 +164,8 @@ module SSHake
                     log_output_chunk(:stderr, data, options)
                   end
                   if options.sudo_password && data =~ /^\[sshake-sudo-password\]:\s\z/
+                    next ch.eof! unless waiting
+
                     log :debug, 'Sending sudo password', length: options.sudo_password.length
                     ch.send_data "#{options.sudo_password}\n"
 
@@ -172,17 +177,20 @@ module SSHake
                 end
 
                 ch.on_request('exit-status') do |_, data|
+                  next unless waiting
+
                   response.exit_code = data.read_long&.to_i
                   log :info, 'Exited', exit_code: response.exit_code
                 end
 
                 ch.on_request('exit-signal') do |_, data|
-                  handle_exit_signal(response, data, options)
+                  handle_exit_signal(response, data, options) if waiting
                 end
 
                 if options.file_to_stream
                   ch.on_process do |_, data|
                     next if ch.eof?
+                    next ch.eof! unless waiting
 
                     if ch.output.length < 128 * 1024
                       if data = options.file_to_stream.read(1024 * 1024)
@@ -271,6 +279,10 @@ module SSHake
 
     private
 
+    def fiber_scheduler?
+      Fiber.respond_to?(:current_scheduler) && !Fiber.current_scheduler.nil?
+    end
+
     # Close the socket of a connection that couldn't be closed cleanly, before
     # letting go of it, as nothing can close it after that.
     def shutdown_session
@@ -320,9 +332,10 @@ module SSHake
     # reject, so the message and String tags are logged as UTF-8 copies.
     # Callers redact first, so redaction sees the original bytes. Any other
     # logger error, such as from a formatter, is reported with Kernel.warn, as
-    # Klogger does for its destinations. CommandTimeout is not a StandardError,
-    # so command timeouts are not caught here. With no logger, nothing is
-    # logged.
+    # Klogger does for its destinations. A command's own timeout is not caught
+    # here, but a StandardError from elsewhere that interrupts the logger, such
+    # as from Thread#raise, can't be told from a logger error. With no logger,
+    # nothing is logged.
     def log(level, message, **tags)
       return if klogger.nil?
 

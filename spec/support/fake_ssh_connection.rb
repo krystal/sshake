@@ -31,7 +31,8 @@ module SSHakeSpecSupport
         lambda do |ch|
           ch.remote_closed!
           ch.close
-          ch.process
+          ch.process unless ch.local_closed?
+          cleanup_channel(ch)
           ch.do_close
         end
       ]
@@ -48,22 +49,32 @@ module SSHakeSpecSupport
         raise 'Scripted SSH exchange exhausted' if step.nil?
 
         step.call(@channels[0])
-        @channels[0]&.process
+        channel = @channels[0]
+        channel.process unless channel.nil? || channel.local_closed?
       end
     end
 
     def shutdown!
     end
 
-    # Play what is left of any open channel, as Net::SSH handles what the
-    # server still sends. Net::SSH also marks each channel's end of input and
-    # closes it first, which this leaves out.
+    # Like Net::SSH, end the input of any open channel and close it, then
+    # handle what the server still sends
     def close
+      @channels.each_value do |channel|
+        channel.eof!
+        channel.close
+      end
+      finish_channels
+    end
+
+    # Handle what the server still sends on any open channel, as running
+    # another command on the same connection does
+    def finish_channels
       loop { @channels.any? }
     end
 
     def cleanup_channel(channel)
-      @channels.delete(channel.local_id)
+      @channels.delete(channel.local_id) if channel.local_closed? && channel.remote_closed?
     end
 
     # The channel messages sent to the server, as [message type, request type]
