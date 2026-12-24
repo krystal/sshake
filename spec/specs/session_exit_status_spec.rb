@@ -66,6 +66,20 @@ describe SSHake::Session, '#execute exit status handling' do
     end
   end
 
+  context 'when the session is set to raise errors' do
+    before { session.raise_on_error = true }
+
+    it 'raises when the options do not say whether to' do
+      expect { execute_with([fake.exit_status(1)], timeout: 5) }.to raise_error(SSHake::ExecutionError)
+      session.disconnect
+      expect { execute_with([fake.exit_status(1)], raise_on_error: nil) }.to raise_error(SSHake::ExecutionError)
+    end
+
+    it 'does not raise when the options turn it off' do
+      expect(execute_with([fake.exit_status(1)], raise_on_error: false).exit_code).to eq 1
+    end
+  end
+
   context 'when the server sends exit-signal' do
     it 'is not successful and records the signal name' do
       response = execute_with([fake.exit_signal('KILL')])

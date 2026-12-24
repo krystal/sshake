@@ -279,8 +279,8 @@ module SSHake
 
     class << self
 
-      def create(*args)
-        session = new(*args)
+      def create(*args, **options)
+        session = new(*args, **options)
 
         if recorder = Thread.current[:sshake_recorder]
           return RecordedSession.new(recorder, session)

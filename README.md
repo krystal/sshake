@@ -66,6 +66,13 @@ session.execute("whoami", :sudo => true, :raise_on_error => true)
 session.execute("login --token s3cr3t-token", :redact => ["s3cr3t-token"])
 session.execute("cat key.pem", :log_output => false)
 
+# You can have every command on a session, including those run by
+# `write_data`, raise an error if it fails. Setting `raise_on_error`
+# for a command overrides the session's setting.
+session.raise_on_error = true
+session.execute("whoami", :timeout => 10)
+session.execute("test -e /etc/example", :raise_on_error => false)
+
 # You can also pass pre-made execution options to the command.
 execution_options = SSHake::ExecutionOptions.new do |r|
   r.sudo
@@ -133,7 +140,7 @@ When a command carries a secret, pass it to `redact` (`r.redact` in the block, o
 
 - the `Executing command` log line;
 - the signal name and error message in the `Exited` log line for a command ended by a signal;
-- `response.command`, where SSHake sets it (responses replayed from a recording or made by a mock carry no command);
+- `response.command`, where SSHake sets it (responses made by a mock carry no command);
 - the `SSHake::ExecutionError` message (the command, stderr and exit signal);
 - the error raised when the server refuses to run the command;
 - the `SSHake::Mock::UnsupportedCommandError` message;
@@ -197,6 +204,17 @@ A few notes about this:
 - YAML files containing the cached data will be saved to disk after each command is
   recorded. If you wish to clear the cache, just delete the appropriate file. Files
   are named based on the name of the block.
+
+- Commands that fail or time out are recorded too. `raise_on_error`, whether set on the
+  session or for a command, applies to replayed responses in the same way as to new
+  ones.
+
+- Running a command again replays its recorded response, even if it failed, so code that
+  retries a command until it succeeds won't reach the server again. The same goes for a
+  command that differs only in its redacted values, such as a login with another
+  password. To run a command again, remove it from the recording.
+
+- `write_data` and `connect` are not recorded, so they always use the server.
 
 - You cannot nest `SSHake.record` blocks.
 

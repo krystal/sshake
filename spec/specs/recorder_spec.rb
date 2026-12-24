@@ -127,6 +127,19 @@ describe SSHake::Recorder do
       expect(response.stdout).to eq "root\n"
     end
 
+    it 'only matches a recording made with raise_on_error when it is turned on' do
+      response = { exit_code: 1, finish_time: 1_583_103_600, start_time: 1_583_100_000, stderr: '' }
+      recorder.cache['whoami'] = [
+        { connection: {}, options: { timeout: 60 }, response: response.merge(stdout: 'without') },
+        { connection: {}, options: { timeout: 60, raise_on_error: true }, response: response.merge(stdout: 'with') }
+      ]
+
+      played = [{}, { raise_on_error: false }, { raise_on_error: true }].map do |hash|
+        recorder.play('whoami', options: SSHake::ExecutionOptions.from_hash(hash)).stdout
+      end
+      expect(played).to eq %w[without without with]
+    end
+
     it 'returns nil when theres no match for the command' do
       expect(recorder.play('whoami')).to be nil
     end

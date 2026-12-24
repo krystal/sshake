@@ -31,5 +31,22 @@ describe SSHake do
     it 'returns a normal session when invoked outside of a record block' do
       expect(SSHake::Session.create(HOST)).to be_a SSHake::Session
     end
+
+    it 'takes the same arguments as Session.new', :aggregate_failures do
+      klogger = Klogger.new(:ssh, destination: '/dev/null')
+      [
+        [['host.example.com', 'dave'], { port: 2345, klogger: klogger }],
+        [['host.example.com'], { port: 2345 }]
+      ].each do |args, options|
+        expected = SSHake::Session.new(*args, **options)
+        recorded = SSHake.record('example') { SSHake::Session.create(*args, **options) }
+
+        [SSHake::Session.create(*args, **options), recorded].each do |session|
+          expect(session).to have_attributes(
+            host: 'host.example.com', user: expected.user, port: 2345, klogger: expected.klogger
+          )
+        end
+      end
+    end
   end
 end

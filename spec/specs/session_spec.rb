@@ -3,6 +3,7 @@
 require 'json'
 require 'stringio'
 require 'spec_helper'
+require 'sshake/recorded_session'
 require 'sshake/session'
 require 'support/fake_ssh_connection'
 
@@ -497,10 +498,11 @@ describe SSHake::Session, '#write_data without a server' do
   end
 end
 
-describe SSHake::Session, '#write_data with redactions' do
-  it 'redacts the destination in the logged mv and in the raised error' do
-    log = StringIO.new
-    session = described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: log))
+describe SSHake::Session, '#write_data when the mv fails' do
+  let(:log) { StringIO.new }
+  let(:session) { described_class.new('host.example.com', 'user', klogger: Klogger.new(:ssh, destination: log)) }
+
+  before do
     sftp = instance_double(Net::SFTP::Session, mkdir!: nil, setstat!: nil, remove!: nil, rmdir!: nil)
     file_factory = instance_double(Net::SFTP::Operations::FileFactory)
     allow(sftp).to receive(:file).and_return(file_factory)
@@ -509,7 +511,9 @@ describe SSHake::Session, '#write_data with redactions' do
     connection = SSHakeSpecSupport::FakeSSHConnection.new([SSHakeSpecSupport::FakeSSHConnection.exit_status(1)])
     connection.define_singleton_method(:sftp) { sftp }
     session.instance_variable_set(:@session, connection)
+  end
 
+  it 'redacts the destination in the logged mv and in the raised error' do
     expect do
       session.write_data('/etc/s3cr3t-app/config', 'data', redact: 's3cr3t', raise_on_error: true)
     end.to raise_error(SSHake::ExecutionError) { |error|
@@ -518,5 +522,18 @@ describe SSHake::Session, '#write_data with redactions' do
     }
     expect(log.string).to include('/etc/[FILTERED]-app/config')
     expect(log.string).not_to include('s3cr3t')
+  end
+
+  {
+    'a session' => -> (session) { session },
+    'a recorded session' => -> (session) { SSHake::RecordedSession.new(SSHake::Recorder.new('example'), session) }
+  }.each do |label, wrap|
+    it "follows the raise_on_error setting of #{label} unless the options turn it off" do
+      writer = wrap.call(session)
+      writer.raise_on_error = true
+
+      expect { writer.write_data('/etc/example', 'data', sudo: true) }.to raise_error(SSHake::ExecutionError, /mv /)
+      expect(writer.write_data('/etc/example', 'data', raise_on_error: false)).to be false
+    end
   end
 end

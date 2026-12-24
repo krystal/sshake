@@ -31,9 +31,10 @@ module SSHake
     # @return [String]
     attr_accessor :sudo_password
 
-    # Should errors be raised?
+    # Should errors be raised? If nil, the session's raise_on_error setting is
+    # used.
     #
-    # @return [Boolean]
+    # @return [Boolean, nil]
     attr_accessor :raise_on_error
 
     # The data to pass to stdin when executing this command
@@ -131,7 +132,7 @@ module SSHake
           options.sudo_user = 'root'
         end
         # rubocop:disable Style/DoubleNegation
-        options.raise_on_error = !!hash[:raise_on_error]
+        options.raise_on_error = !!hash[:raise_on_error] unless hash[:raise_on_error].nil?
         # rubocop:enable Style/DoubleNegation
         options.stdin = hash[:stdin]
         options.stdout = hash[:stdout]
