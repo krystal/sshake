@@ -86,8 +86,13 @@ module SessionRedactionSpec
   # channel per command.
   class FakeSession
 
+    Transport = Struct.new(:socket)
+
+    attr_reader :transport
+
     def initialize(channels)
       @channels = channels.dup
+      @transport = Transport.new
     end
 
     def open_channel(&block)

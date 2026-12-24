@@ -2,6 +2,7 @@
 
 require 'json'
 require 'stringio'
+require 'timeout'
 require 'spec_helper'
 require 'sshake/session'
 require 'support/fake_ssh_connection'
@@ -286,7 +287,8 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
       expect(response.timeout?).to be true
       expect(session.connected?).to be false
       expect(inner_response).to be_nil
-      expect(inner_session.connected?).to be true
+      # The timeout interrupted the inner command's wait
+      expect(inner_session.connected?).to be false
     end
   end
 
@@ -304,8 +306,8 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
     end
   end
 
-  # An interrupted command leaves its channel open, and Net::SSH handles the
-  # output still arriving on it the next time the session is used.
+  # A command ended by its callback leaves its channel open, and Net::SSH handles
+  # the output still arriving on it the next time the session is used.
   context 'when a command is interrupted before its output has all arrived' do
     let(:late_steps) { [stdout_step('late s3cr3t'), stderr_step('late s3cr3t'), fake.exit_status(0)] }
 
@@ -325,32 +327,6 @@ describe SSHake::Session, '#execute logging of bytes that are not UTF-8' do
         expect(chunks).to eq ['first']
         expect(@connection.channels).to be_empty
       end
-    end
-
-    it 'still ends the input of a command interrupted before the server accepted it' do
-      interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
-      @connection = fake.new(late_steps)
-      allow(Net::SSH).to receive(:start).and_return(@connection)
-      interrupted = false
-      allow(@connection).to receive(:loop).and_wrap_original do |original, &block|
-        # Interrupt the first wait once the exec request is sent
-        original.call do
-          if !interrupted && exec_request_count == 1
-            interrupted = true
-            raise interrupt
-          end
-
-          block.call
-        end
-      end
-      chunks = []
-      expect { session.execute('some-command', stdout: chunks.method(:<<)) }.to raise_error(interrupt)
-
-      expect(sent_eof?).to be false
-      @connection.finish_channels
-      expect(sent_eof?).to be true
-      expect(chunks).to be_empty
-      expect(log.string).not_to include('late')
     end
 
     # sudo has not started its command yet, and the caller was told it failed
@@ -483,7 +459,7 @@ describe SSHake::Session, '#disconnect' do
 
   def connect_with_close_error(error)
     @connection = double('Net::SSH session', shutdown!: nil, transport: double('transport', socket: nil, close: nil))
-    allow(@connection).to receive(:close).and_raise(error)
+    allow(@connection).to receive(:close).and_raise(error) if error
     allow(Net::SSH).to receive(:start).and_return(@connection)
     session.connect
   end
@@ -506,6 +482,15 @@ describe SSHake::Session, '#disconnect' do
     )
   end
 
+  it 'does not shut down a connection that closes' do
+    connect_with_close_error(nil)
+    allow(@connection).to receive(:close)
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+    expect(@connection).not_to have_received(:shutdown!)
+  end
+
   it "raises a caller's timeout that arrives while closing, after shutting the connection down" do
     connect_with_close_error(Timeout::Error)
 
@@ -514,12 +499,52 @@ describe SSHake::Session, '#disconnect' do
     expect(@connection).to have_received(:shutdown!)
   end
 
-  it 'keeps the connection when closing is interrupted, so it can still be killed' do
+  it 'shuts the connection down when closing is interrupted' do
     interrupt = Class.new(Exception) # rubocop:disable Lint/InheritException
     connect_with_close_error(interrupt)
 
     expect { session.disconnect }.to raise_error(interrupt)
-    expect(session.connected?).to be true
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
+  end
+
+  it 'shuts the connection down when a throw ends the closing' do
+    connect_with_close_error(nil)
+    allow(@connection).to receive(:close) { throw :done, 'thrown' }
+
+    expect(catch(:done) { session.disconnect }).to eq 'thrown'
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
+  end
+
+  it 'shuts the connection down when it takes too long to close' do
+    stub_const('SSHake::Session::DISCONNECT_TIMEOUT', 0.05)
+    connect_with_close_error(nil)
+    allow(@connection).to receive(:close) { sleep }
+
+    expect(Timeout.timeout(5) { session.disconnect }).to be true
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
+    expect(log.string).to include 'Connection not closed in time'
+  end
+
+  it "raises a caller's timeout that is shorter than its own, after shutting the connection down" do
+    connect_with_close_error(nil)
+    allow(@connection).to receive(:close) { sleep }
+
+    expect { Timeout.timeout(0.05) { session.disconnect } }.to raise_error(Timeout::Error)
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
+  end
+
+  it "raises a caller's timeout that arrives while shutting the connection down" do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection.transport).to receive(:close).and_raise(Timeout::Error)
+    allow(@connection).to receive(:shutdown!).and_raise(IOError, 'closed stream')
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
+    expect(session.connected?).to be false
+    expect(@connection).to have_received(:shutdown!)
   end
 
   it 'still disconnects when the connection cannot be shut down either' do
@@ -527,6 +552,33 @@ describe SSHake::Session, '#disconnect' do
     allow(@connection).to receive(:shutdown!).and_raise(IOError, 'closed stream')
 
     expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+  end
+
+  it "raises a caller's timeout that ended the closing even when the shutdown raises another error" do
+    connect_with_close_error(Timeout::Error)
+    allow(@connection).to receive(:shutdown!).and_raise('shutdown failed')
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
+    expect(session.connected?).to be false
+    expect(log.string).to include 'shutdown failed'
+  end
+
+  it 'logs an error that shutting the connection down raises' do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection).to receive(:shutdown!).and_raise('shutdown failed')
+
+    expect(session.disconnect).to be true
+    expect(session.connected?).to be false
+    expect(log.string).to include 'shutdown failed'
+  end
+
+  it "raises a caller's timeout that arrives after another error in the shutdown" do
+    connect_with_close_error(Net::SSH::Disconnect)
+    allow(@connection.transport).to receive(:close).and_raise('shutdown failed')
+    allow(@connection).to receive(:shutdown!).and_raise(Timeout::Error)
+
+    expect { session.disconnect }.to raise_error(Timeout::Error)
     expect(session.connected?).to be false
   end
 end

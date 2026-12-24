@@ -5,7 +5,9 @@ require 'net/ssh'
 module SSHakeSpecSupport
   # An offline stand-in for Net::SSH::Connection::Session that drives a real
   # Net::SSH::Connection::Channel through a scripted exchange. Each step is a
-  # lambda that receives the channel and plays one server-side event.
+  # lambda that receives the channel and plays one server-side event. Every
+  # channel plays the steps given here, between the server accepting its command
+  # and closing it, unless #scripts has all the steps for its number.
   #
   # This avoids requiring net/ssh/test, which permanently patches net-ssh
   # classes and would affect other specs running in the same process.
@@ -23,11 +25,25 @@ module SSHakeSpecSupport
       alias_method :pending_write?, :pending_write
     end
 
-    attr_reader :channels, :options, :logger, :sent
-    attr_accessor :transport
+    CONFIRM = -> (ch) { ch.do_open_confirmation(1, 0x200000, 0x8000) }
+    ACCEPT = lambda(&:do_success)
+    REFUSE = lambda(&:do_failure)
+    CLOSE = lambda do |ch|
+      ch.remote_closed!
+      ch.close
+      ch.process unless ch.local_closed?
+      ch.connection.cleanup_channel(ch)
+      ch.do_close
+    end
+
+    attr_reader :channels, :options, :logger, :sent, :scripts
+    attr_accessor :transport, :sftp
 
     def initialize(remote_steps)
       @remote_steps = remote_steps
+      @scripts = {}
+      @steps = []
+      @opened = 0
       @channels = {}
       @options = {}
       @logger = nil
@@ -36,37 +52,32 @@ module SSHakeSpecSupport
       @shut_down = false
     end
 
+    # The steps of a new channel come before those left for the others, so a
+    # command run by a callback finishes before the command that called it
     def open_channel(type = 'session', &on_confirm)
-      channel = Net::SSH::Connection::Channel.new(self, type, 0, &on_confirm)
-      @channels[0] = channel
-      @steps = [
-        -> (ch) { ch.do_open_confirmation(1, 0x200000, 0x8000) },
-        lambda(&:do_success),
-        *@remote_steps,
-        lambda do |ch|
-          ch.remote_closed!
-          ch.close
-          ch.process unless ch.local_closed?
-          cleanup_channel(ch)
-          ch.do_close
-        end
-      ]
-      channel
+      id = @opened
+      @opened += 1
+      channel = Net::SSH::Connection::Channel.new(self, type, id, &on_confirm)
+      steps = @scripts[id] || [CONFIRM, ACCEPT, *@remote_steps, CLOSE]
+      @steps.unshift(*steps.map { |step| [channel, step] })
+      @channels[id] = channel
     end
 
     def send_message(message)
       @sent << message
     end
 
-    def loop
-      while yield
-        step = @steps.shift
-        raise 'Scripted SSH exchange exhausted' if step.nil?
+    alias loop_forever loop
 
-        step.call(@channels[0])
-        channel = @channels[0]
-        channel.process unless channel.nil? || channel.local_closed?
+    # Like Net::SSH, take StopIteration from a callback as the end of the loop,
+    # then handle what else has arrived. Nothing has after any other end.
+    def loop
+      loop_forever do
+        return unless yield
+
+        play_step
       end
+      play_step
     end
 
     def shutdown!
@@ -86,6 +97,7 @@ module SSHakeSpecSupport
         channel.close
       end
       finish_channels
+      @transport.close
     end
 
     # Handle what the server still sends on any open channel, as running
@@ -96,6 +108,16 @@ module SSHakeSpecSupport
 
     def cleanup_channel(channel)
       @channels.delete(channel.local_id) if channel.local_closed? && channel.remote_closed?
+    end
+
+    def play_step
+      raise IOError, 'closed stream' if @shut_down
+
+      channel, step = @steps.shift
+      raise 'Scripted SSH exchange exhausted' if step.nil?
+
+      step.call(channel)
+      @channels.dup.each_value { |open| open.process unless open.local_closed? }
     end
 
     # The channel messages sent to the server, as [message type, request type]

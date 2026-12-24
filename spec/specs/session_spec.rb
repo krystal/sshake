@@ -177,10 +177,10 @@ describe SSHake::Session, '#write_data without a server' do
   end
 
   let(:log) { StringIO.new }
-  let(:ssh) { instance_double(Net::SSH::Connection::Session, sftp: sftp) }
+  let(:ssh) { ssh_connection(sftp) }
   let(:sftp) { instance_double(Net::SFTP::Session, file: file_factory) }
   let(:file_factory) { instance_double(Net::SFTP::Operations::FileFactory) }
-  let(:file) { instance_double(Net::SFTP::Operations::File) }
+  let(:file) { instance_double(Net::SFTP::Operations::File, close: nil) }
   let(:written) { [] }
   let(:executed) { [] }
   # Every SFTP call, in order, as [method, path, *args]
@@ -196,6 +196,11 @@ describe SSHake::Session, '#write_data without a server' do
     SSHake::Response.new.tap { |r| r.exit_code = exit_code }
   end
 
+  def ssh_connection(sftp_double)
+    transport = instance_double(Net::SSH::Transport::Session, socket: nil, close: nil)
+    instance_double(Net::SSH::Connection::Session, sftp: sftp_double, transport: transport, shutdown!: nil)
+  end
+
   def record_sftp_calls(sftp_double, *methods)
     methods.each do |method|
       allow(sftp_double).to receive(method) { |*args| sftp_calls << [method, *args] }
@@ -203,11 +208,12 @@ describe SSHake::Session, '#write_data without a server' do
   end
 
   before do
-    session.instance_variable_set(:@session, ssh)
+    allow(Net::SSH).to receive(:start).and_return(ssh)
+    session.connect
     record_sftp_calls(sftp, :mkdir!, :setstat!, :remove!, :rmdir!)
-    allow(file_factory).to receive(:open) do |*args, &block|
+    allow(file_factory).to receive(:open) do |*args|
       sftp_calls << [:open, *args]
-      block.call(file)
+      file
     end
     allow(file).to receive(:write) { |chunk| written << chunk }
     allow(session).to receive(:execute) do |command, _options|
@@ -235,6 +241,7 @@ describe SSHake::Session, '#write_data without a server' do
         [:rmdir!, staging_dir]
       ]
       expect(written).to eq ['a' * 1024, 'a' * 476]
+      expect(file).to have_received(:close).once
       expect(executed).to eq ["mv #{staged_file} /etc/example"]
     end
 
@@ -419,9 +426,8 @@ describe SSHake::Session, '#write_data without a server' do
     end
 
     it 'reconnects before cleaning up when the mv timed out' do
-      new_ssh = instance_double(Net::SSH::Connection::Session)
       new_sftp = instance_double(Net::SFTP::Session)
-      allow(new_ssh).to receive(:sftp).and_return(new_sftp)
+      new_ssh = ssh_connection(new_sftp)
       record_sftp_calls(new_sftp, :remove!, :rmdir!)
       allow(session).to receive(:execute) do
         session.instance_variable_set(:@session, nil) # as #kill! does on timeout
@@ -436,6 +442,61 @@ describe SSHake::Session, '#write_data without a server' do
       expect(session.write_data('/etc/example', 'data')).to be false
       expect(sftp_calls.last(2)).to eq [[:remove!, staged_file], [:rmdir!, staging_dir]]
     end
+  end
+
+  context 'when the upload ends early' do
+    let(:new_sftp) { instance_double(Net::SFTP::Session) }
+    let(:new_ssh) { ssh_connection(new_sftp) }
+
+    before { allow(Net::SSH).to receive(:start).and_return(new_ssh) }
+
+    it 'shuts an interrupted connection down and removes what it staged over a new one' do
+      record_sftp_calls(new_sftp, :remove!, :rmdir!)
+      expect(sftp).not_to receive(:remove!)
+      expect(sftp).not_to receive(:rmdir!)
+      allow(file).to receive(:write).and_raise(interrupt)
+
+      expect { session.write_data('/etc/example', 'data') }.to raise_error(interrupt)
+      expect(ssh).to have_received(:shutdown!)
+      expect(file).not_to have_received(:close)
+      expect(sftp_calls.last(2)).to eq [[:remove!, staged_file], [:rmdir!, staging_dir]]
+      expect(session.session).to be new_ssh
+    end
+
+    it 'keeps the connection and closes the file when the server reports an error' do
+      allow(file).to receive(:write).and_raise(sftp_error)
+
+      expect { session.write_data('/etc/example', 'data') }.to raise_error(sftp_error)
+      expect(file).to have_received(:close).once
+      expect(ssh).not_to have_received(:shutdown!)
+      expect(session.session).to be ssh
+    end
+
+    it 'tries to reconnect only once to remove what it staged' do
+      allow(file).to receive(:write).and_raise(interrupt)
+      attempts = 0
+      allow(Net::SSH).to receive(:start) do
+        attempts += 1
+        raise Errno::ECONNREFUSED
+      end
+
+      expect { session.write_data('/etc/example', 'data') }.to raise_error(interrupt)
+      expect(attempts).to eq 1
+      expect(log.string).to include 'Failed to remove temporary file'
+    end
+  end
+
+  it 'keeps the connection and has nothing to remove when the server refuses a channel' do
+    allow(ssh).to receive(:sftp).and_raise(Net::SSH::ChannelOpenFailed.new(2, 'connect failed'))
+
+    expect { session.write_data('/etc/example', 'data') }.to raise_error(Net::SSH::ChannelOpenFailed)
+    expect(ssh).to have_received(:sftp).once
+    expect(session.session).to be ssh
+  end
+
+  it 'fails before it touches the server when the data is not a string' do
+    expect { session.write_data('/etc/example', nil) }.to raise_error(NoMethodError)
+    expect(sftp_calls).to be_empty
   end
 
   context 'when the staging fails' do
@@ -504,7 +565,8 @@ describe SSHake::Session, '#write_data with redactions' do
     sftp = instance_double(Net::SFTP::Session, mkdir!: nil, setstat!: nil, remove!: nil, rmdir!: nil)
     file_factory = instance_double(Net::SFTP::Operations::FileFactory)
     allow(sftp).to receive(:file).and_return(file_factory)
-    allow(file_factory).to receive(:open).and_yield(instance_double(Net::SFTP::Operations::File, write: nil))
+    allow(file_factory).to receive(:open)
+      .and_return(instance_double(Net::SFTP::Operations::File, write: nil, close: nil))
     # The mv runs through the real #execute and exits 1
     connection = SSHakeSpecSupport::FakeSSHConnection.new([SSHakeSpecSupport::FakeSSHConnection.exit_status(1)])
     connection.define_singleton_method(:sftp) { sftp }
